@@ -165,6 +165,79 @@ the dGPU clock lock and D3cold, the battery registers, and the safety contract.
 Everything was measured on this model; the EC offsets do not transfer to another
 board without measuring it first.
 
+## Windows
+
+The Windows backend lives in `omenctl_winrt.py`; `omenctl.py` selects it when
+`os.name == "nt"`. It writes the same percent setpoints (`0x2C`/`0x2D`) as the
+Linux build, through WinRing0, so the curve and the 255 latch are identical.
+
+### Requirements
+
+- an **administrator** shell (the EC driver is kernel-mode);
+- a WinRing0 copy: extract it from OmenMon with
+  `powershell -ExecutionPolicy Bypass -File extract_driver.ps1`
+  (or set `OMENCTL_WINRING0_SYS` to a `WinRing0x64.sys` / `OmenMon.sys`);
+- **stop OmenMon** and disable its `OmenMon` scheduled task: it writes the same
+  EC registers, and two writers fight over the setpoints;
+- Python 3.9+ (the official embeddable 3.12 runtime works; with it, add the
+  repository directory to `python3xx._pth` so `import omenctl_winrt` resolves).
+
+### Install
+
+From an elevated PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install_win.ps1
+```
+
+It copies the tool to `%LOCALAPPDATA%\Programs\omenctl`, bundles the embeddable
+Python runtime when needed, extracts WinRing0 from OmenMon, creates the
+`omenctl` logon task (`HighestAvailable`) and starts the supervised daemon.
+Use `-KeepOmenMon` to leave OmenMon's logon task enabled, `-InstallDir` to pick
+another location, and `-Python` to use an existing interpreter.
+
+The daemon and the logon task run under `pythonw.exe`, so no console window
+appears; their output goes to `%ProgramData%\omenctl\daemon.log`. `omenctl.cmd`
+in the install directory is the command-line entry point (run it from an
+elevated shell).
+
+### Usage
+
+```powershell
+python omenctl.py status --json
+python omenctl.py doctor        # read-only self-check
+python omenctl.py boost on|off|status   # PERFBOOSTMODE, no driver
+python omenctl.py start          # daemon owns 0x2C/0x2D, writes 255 on stop
+python omenctl.py fan all 40     # manual percent (while the daemon runs)
+python omenctl.py fan all auto
+python omenctl.py enable         # logon task (schtasks), HighestAvailable
+python omenctl.py stop
+```
+
+State and logs live in `%ProgramData%\omenctl`; the daemon log is `daemon.log`.
+
+`doctor` (read-only self-check) and `boost on|off|status` (Windows
+`PERFBOOSTMODE`, no driver) work on Windows. Not ported yet: `tui`, `watch`,
+`profile`, and the `curve` editor -- edit `%ProgramData%\omenctl\fans.json`
+instead; the daemon reloads it when it changes. `status -w` works in Windows
+Terminal (ANSI/VT is enabled by the backend).
+
+### Caveats
+
+- WinRing0 is on Microsoft's vulnerable-driver blocklist and only loads while
+  Memory Integrity / HVCI is off (the same condition OmenMon needs). A Windows
+  or Defender update can start blocking it.
+- A hard kill of the daemon is covered: it runs under a supervisor process
+  that writes the 255s when the worker dies (crash, OOM, `Stop-Process`). Only
+  killing the supervisor itself can leave the last setpoint latched; run
+  `reset --raw` in that case. Clean stops, Ctrl-C and `omenctl stop` always
+  release the latch.
+- EC transactions are serialised on OmenMon's `Global\Access_EC` mutex. The
+  Windows ACPI driver can still consume a response; reads then fall back to the
+  data port, the same strategy OmenMon uses.
+- `status` reads RPMs and temperatures from the EC; power limits and the GPU
+  performance states are Linux/SMU features and show as unknown on Windows.
+
 ## License
 
 MIT. See `LICENSE`.

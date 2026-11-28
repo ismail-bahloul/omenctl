@@ -41,7 +41,10 @@ the 4 setpoint/readback bytes + the GPU temp (~1 ms/tick) instead of the whole
 once.
 """
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:          # Windows: the named-mutex lock in omenctl_winrt is used
+    fcntl = None
 import glob
 import json
 import math
@@ -53,8 +56,20 @@ import socket
 import struct
 import subprocess
 import sys
-import syslog
+try:
+    import syslog
+except ImportError:          # Windows: no syslog; it becomes a no-op
+    class _NullSyslog:
+        LOG_INFO, LOG_ERR = 6, 3
+        def openlog(self, *a, **k): pass
+        def syslog(self, *a, **k): pass
+        def closelog(self, *a, **k): pass
+    syslog = _NullSyslog()
 import time
+
+IS_WIN = os.name == "nt"
+if IS_WIN:
+    import omenctl_winrt as winrt
 
 ECIO = "/sys/kernel/debug/ec/ec0/io"
 HWMON = "/sys/class/hwmon"
@@ -279,6 +294,10 @@ class Rig:
         return cpu, gpu, regs
 
 
+if IS_WIN:
+    Rig = winrt.WinRig
+
+
 def fan_temp(fan, cpu, gpu):
     return cpu if fan["write_reg"] == SET_CPU else gpu
 
@@ -418,6 +437,28 @@ def cmd_reset(args):
     """Hand the fans to the EC. By hand this must STICK, so a running daemon is
     stopped first (it would rewrite the setpoints within a second); the unit's
     stop path and the wrapper use --raw, which only writes the 255s."""
+    if IS_WIN:
+        if not getattr(args, "raw", False) and daemon_running():
+            if not winrt.stop_daemon():
+                print("reset: could not stop the daemon; try `omenctl stop` first")
+                return 1
+        ok = True
+        try:
+            rig = Rig(0, writable=True)
+        except OSError as e:
+            print("reset: cannot open EC: %s" % e)
+            return 1
+        for reg in (SET_CPU, SET_GPU):
+            try:
+                rig.ec_write(reg, RESET_VALUE)
+                back = rig.ec_read(reg)[0]
+                print("reset: 0x%02X -> %d (readback %d)" % (reg, RESET_VALUE, back))
+                ok = ok and back == RESET_VALUE
+            except OSError as e:
+                print("reset: 0x%02X FAILED: %s" % (reg, e))
+                ok = False
+        rig.close()
+        return 0 if ok else 1
     if not getattr(args, "raw", False) and subprocess.run(
             ["systemctl", "is-active", "--quiet", "omenctl"]).returncode == 0:
         rc = subprocess.run(["systemctl", "stop", "omenctl"]).returncode
@@ -825,6 +866,8 @@ def power_state(ra, rig, pkg_w, battery=None):
     """Platform/power facts for `status`, from sysfs and the SMU PM table. `battery`
     = (capacity, extender) if the caller already read them from the EC."""
     cap, extender = battery or (battery_capacity(rig), battery_extender(rig))
+    if IS_WIN:
+        return winrt.power_state(ra, rig, pkg_w, cap, extender, read_mode())
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
     gov = sysfs(cpu0 + "scaling_governor")
     fmax = read_int(cpu0 + "scaling_max_freq")
@@ -951,6 +994,8 @@ def cmd_service(args):
     """start / stop / restart the fan daemon, and enable / disable it at boot
     (both also act now). `stop`/`disable` leave the fans on the EC's own curve
     (the stop path writes the 255s); `start`/`enable` take them back."""
+    if IS_WIN:
+        return winrt.cmd_service(args.cmd, sys.executable, os.path.abspath(__file__))
     argv = {"enable": ["enable", "--now"], "disable": ["disable", "--now"]}.get(
         args.cmd, [args.cmd])
     rc = subprocess.run(["systemctl"] + argv + ["omenctl"]).returncode
@@ -986,7 +1031,11 @@ class Monitor:
         cpu, gpu, regs = rig.temps()
         for label, t in (("CPU", cpu), ("GPU", gpu)):
             self.hist[label] = (self.hist[label] + [t])[-HISTORY_SAMPLES:]
-        rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None for i in (1, 2)]
+        if IS_WIN:
+            rpms = winrt.rpms(rig)
+        else:
+            rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
+                    for i in (1, 2)]
         # 7 of the 13 EC bytes a sample would read, for values that barely ever change
         if self.battery is None or time.monotonic() - self.battery_at >= BATTERY_EVERY:
             self.battery = (battery_capacity(rig), battery_extender(rig))
@@ -1028,6 +1077,8 @@ def state_json(d):
 
 def daemon_running():
     """True if the fan daemon holds its lock (no process spawn)."""
+    if IS_WIN:
+        return winrt.lock_held()
     try:
         with open(LOCK, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2461,6 +2512,8 @@ def log_boot_limits():
 def cmd_boost(args):
     """CPU boost is part of the mode: off = quiet, on = auto. It only matters in
     those two (perf needs it on, eco's 2.4 GHz cap is below the base clock)."""
+    if IS_WIN:
+        return winrt.cmd_boost(args.state)
     mode = read_mode()
     want_boost = None
     if args.state in ("on", "off"):
@@ -2674,13 +2727,23 @@ def cmd_watch(_args):
 
 
 def cmd_run(args):
-    lock = open(LOCK, "w")                    # kept open (= held) until we exit
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("omenctl run: another instance already owns the fans "
-              "(systemctl stop omenctl, or stop the other one)", flush=True)
-        return 1
+    if IS_WIN:
+        if winrt.omenmon_running():
+            print("omenctl run: OmenMon is running and writes the same EC "
+                  "registers; stop it first (Task Scheduler -> OmenMon)", flush=True)
+            return 1
+        lock = winrt.acquire_lock()
+        if lock is None:
+            print("omenctl run: another instance already owns the fans", flush=True)
+            return 1
+    else:
+        lock = open(LOCK, "w")                # kept open (= held) until we exit
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("omenctl run: another instance already owns the fans "
+                  "(systemctl stop omenctl, or stop the other one)", flush=True)
+            return 1
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     rig = Rig(args.gpu_offset, writable=True)
@@ -2688,7 +2751,18 @@ def cmd_run(args):
     fans = FANS
     curve_stamp = curve_mtime()
 
-    regs = rig.ec_read(SET_CPU, 4)
+    try:
+        regs = rig.ec_read(SET_CPU, 4)
+    except OSError as e:
+        print("run: initial EC read failed (%s); recovery write" % e, flush=True)
+        try:
+            for reg in (SET_CPU, SET_GPU):
+                rig.ec_write(reg, RESET_VALUE)
+            regs = rig.ec_read(SET_CPU, 4)
+        except OSError as e2:
+            print("run: EC still unavailable (%s); giving up" % e2, flush=True)
+            rig.close()
+            return 1
     idx = {f["write_reg"]: initial_index(f["thr"], regs[f["write_reg"] - SET_CPU + 2])
            for f in fans}
     notified = False
@@ -2776,12 +2850,68 @@ def cmd_run(args):
         time.sleep(1)
 
     # clean stop: release the latch ourselves before the unit's stop path runs
+    if IS_WIN:
+        try:
+            for reg in (SET_CPU, SET_GPU):
+                rig.ec_write(reg, RESET_VALUE)
+            print("reset: 0x2C/0x2D -> 255", flush=True)
+        except OSError as e:
+            print("reset on exit failed: %s" % e, flush=True)
+        finally:
+            rig.close()
+        return 0
     rig.close()
     args.raw = True                      # we ARE the daemon: only write the 255s
     return cmd_reset(args)
 
 
+def cmd_supervise(args):
+    """Windows wrapper: run the daemon as a child and release the latch (255)
+    when it exits, however it died (crash, OOM, hard kill). The child still
+    writes its own 255 on a clean stop; this is the belt to that braces."""
+    if not IS_WIN:
+        return cmd_run(args)
+    if winrt.omenmon_running():
+        print("omenctl supervise: OmenMon is running; stop it first", flush=True)
+        return 1
+    winrt.reset_stop_event()
+    cmd = [sys.executable, os.path.abspath(__file__), "run"]
+    off = getattr(args, "gpu_offset", None)
+    if off is not None:
+        cmd += ["--gpu-offset", str(off)]
+    child = subprocess.Popen(cmd, stdout=sys.stdout, stderr=sys.stderr)
+    try:
+        rc = child.wait()
+    except KeyboardInterrupt:
+        winrt.set_stop_event()
+        rc = child.wait()
+    # The child is gone. Release only if nobody else owns the fans now: a child
+    # that exited because another instance holds the lock (or because OmenMon is
+    # running) must not clear the owner's setpoints. Taking the lock ourselves is
+    # what proves exclusive ownership, and it also closes the race with a `start`
+    # that could grab it between a check and the write.
+    if winrt.omenmon_running():
+        print("supervisor: OmenMon is running; not releasing", flush=True)
+        return rc
+    guard = winrt.acquire_lock()          # kept open until this process exits
+    if guard is None:
+        print("supervisor: another instance owns the fans; not releasing", flush=True)
+        return rc
+    try:
+        rig = Rig(0, writable=True)
+        for reg in (SET_CPU, SET_GPU):
+            rig.ec_write(reg, RESET_VALUE)
+        rig.close()
+        print("supervisor: released 0x2C/0x2D -> 255", flush=True)
+    except OSError as e:
+        print("supervisor: release failed: %s" % e, flush=True)
+        return 1
+    return rc
+
+
 def model_info():
+    if IS_WIN:
+        return winrt.model_info()
     root = os.environ.get("OMENCTL_DMI_DIR", "/sys/class/dmi/id")
     return (sysfs(root + "/product_name", ""),
             sysfs(root + "/board_name", ""))
@@ -2898,6 +3028,9 @@ def cmd_doctor(_args):
     an EFI variable -- the one exception is opening the EC O_RDWR to prove the
     daemon will be able to. Nothing is written through that descriptor.
     """
+    if IS_WIN:
+        ok, product, board = model_supported()
+        return winrt.doctor(ok, product, board)
     import shutil
     fails = warns = 0
 
@@ -3084,7 +3217,49 @@ def cmd_doctor(_args):
     return 1 if fails else 0
 
 
+def _apply_win_paths():
+    """Everything writable lives under %ProgramData%\\omenctl on Windows."""
+    global LOCK, FAN_OVERRIDE, CURVE_FILE, MODE_FILE, BOOT_SEEN, APPLY_LOCK, LAST_APPLY
+    d = winrt.data_dir()
+    LOCK = os.path.join(d, "omenctl.lock")
+    FAN_OVERRIDE = os.path.join(d, "fans")
+    CURVE_FILE = os.environ.get("OMENCTL_CURVE_FILE", os.path.join(d, "fans.json"))
+    MODE_FILE = os.path.join(d, "mode")
+    BOOT_SEEN = os.path.join(d, "boot-seen")
+    APPLY_LOCK = os.path.join(d, "profile.lock")
+    LAST_APPLY = os.path.join(d, "profile.last")
+
+
+def _install_stop_watcher():
+    """`omenctl stop` sets a named event; the daemon turns it into `stop`."""
+    import threading
+    handle = winrt.stop_event()
+
+    def watch():
+        while True:
+            if winrt.wait_handle(handle, 500):
+                globals()["stop"] = True
+                return
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main():
+    if IS_WIN:
+        _apply_win_paths()
+        if sys.stdout is None or sys.stderr is None:
+            _log = open(os.path.join(winrt.data_dir(), "daemon.log"), "a",
+                        encoding="utf-8", buffering=1)
+            if sys.stdout is None:
+                sys.stdout = _log
+            if sys.stderr is None:
+                sys.stderr = _log
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+        winrt.enable_vt()
     ap = argparse.ArgumentParser(
         prog="omenctl",
         description="Fans and power for HP OMEN laptops: fan control is "
@@ -3144,16 +3319,36 @@ def main():
     p = sub.add_parser("run")
     p.add_argument("--gpu-offset", type=float, default=3.0, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_run)
+    p = sub.add_parser("supervise")
+    p.add_argument("--gpu-offset", type=float, default=3.0, help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_supervise)
     p = sub.add_parser("reset")
     p.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_reset)
 
     args = ap.parse_args()
+    if IS_WIN:
+        if args.cmd in ("tui", "watch", "profile", "probe"):
+            sys.exit("omenctl %s: not implemented on Windows yet" % args.cmd)
+        if args.cmd == "curve":
+            sys.exit("omenctl curve: the editor needs curses; edit %s "
+                     "(the daemon reloads it when it changes)" % CURVE_FILE)
+        if args.cmd == "run":
+            winrt.reset_stop_event()
+            _install_stop_watcher()
     if command_needs_fan_board(args):  # reset --raw is the emergency release
         check_fan_board(args.cmd)
-    if os.geteuid() != 0:
+    if IS_WIN:
+        if not winrt.is_admin():
+            sys.exit("administrator rights needed for the EC driver")
+    elif os.geteuid() != 0:
         sys.exit("root needed for the EC fan map, ryzenadj and the cpufreq writes")
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except OSError as e:
+        if IS_WIN:
+            sys.exit("omenctl: %s" % e)
+        raise
 
 
 if __name__ == "__main__":
