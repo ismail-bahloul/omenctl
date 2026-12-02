@@ -11,7 +11,12 @@ install -Dm755 "$HERE/omenctl-run.sh" /usr/local/bin/omenctl-run.sh
 install -Dm644 "$HERE/omenctl.service" /etc/systemd/system/omenctl.service
 
 systemctl daemon-reload
-systemctl enable --now omenctl.service
 
-echo "omenctl installed: the fan governor now owns the setpoints."
-echo "Stop it with: sudo systemctl stop omenctl   (fans return to the EC)"
+if systemctl enable --now omenctl.service; then
+    echo "omenctl installed: the fan governor now owns the setpoints."
+    echo "Stop it with: sudo systemctl stop omenctl   (fans return to the EC)"
+else
+    systemctl disable --now omenctl.service >/dev/null 2>&1 || true
+    echo "omenctl installed, but the fan daemon is not available on this board."
+    echo "Power and monitoring still work: sudo omenctl probe / profile ..."
+fi

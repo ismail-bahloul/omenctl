@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Omenctl -- fans and power for the HP OMEN 15.
+"""Omenctl -- fans and power for HP OMEN laptops. Fan control is board-gated;
+power profiles and monitoring are portable to other AMD OMEN boards.
 
 Subcommands:
 
@@ -14,6 +15,7 @@ Subcommands:
              stop path and the wrapper use that).
     status   fans + power state: temps, setpoints, profile, limits (-w: live).
     doctor   read-only self-check: model, EC, SMU, dGPU, WiFi, units, fans.
+    probe    read-only capability report: fan control, power, dGPU, WiFi.
     profile  apply a CPU/GPU power profile (ac|battery|perf|quiet|eco|auto|guard).
              The result is read back; a mismatch is retried once and exit 1.
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
@@ -47,6 +49,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -2197,10 +2200,15 @@ LAST_APPLY = "/run/omenctl-profile.last"    # mtime = end of the last apply
 PLATFORM_PROFILE = "/sys/class/platform-profile/platform-profile-0/profile"
 PM_TABLE = "/sys/kernel/ryzen_smu_drv/pm_table"
 # The EC register map below (fan setpoints 0x2C/0x2D, temps 0x49/0x57, battery
-# 0x70...) was measured on this model only. Other OMENs map those bytes to other
-# things, so omenctl refuses to run anywhere else (see check_model).
+# 0x70...) was measured on this model only. Fan commands are gated on
+# SUPPORTED_BOARDS; power profiles, doctor, probe and watch use
+# ryzen_smu/ryzenadj and sysfs, and work on other boards without touching it.
 SUPPORTED_PRODUCT = "OMEN Laptop 15-en1"       # prefix of DMI product_name
 SUPPORTED_BOARDS = ("88D2",)                   # DMI board_name verified so far
+FAN_COMMANDS = frozenset({
+    "run", "fan", "curve", "tui", "status", "start", "stop", "restart",
+    "enable", "disable", "reset",
+})
 LEGACY_BOOST = "/var/lib/omenctl/boost"   # older per-setting files, migrated once
 LEGACY_ECO = "/var/lib/omenctl/eco"
 
@@ -2772,31 +2780,102 @@ def model_supported():
             product, board)
 
 
-def model_check_required(args):
-    """`reset --raw` is the emergency latch release: it must write the 255s even
-    when the DMI is unreadable (e.g. after a flash experiment). Every other
-    command keeps the model gate."""
-    return args.cmd != "doctor" and not (
-        args.cmd == "reset" and getattr(args, "raw", False))
+def command_needs_fan_board(args):
+    """Fan commands write the EC map measured on this model only. `reset --raw`
+    is the emergency latch release: it must write the 255s even when the DMI is
+    unreadable (e.g. after a flash experiment)."""
+    if args.cmd == "reset" and getattr(args, "raw", False):
+        return False
+    return args.cmd in FAN_COMMANDS
 
 
-def check_model():
-    """Refuse to touch the EC on hardware this was not measured on.
+def check_fan_board(cmd):
+    """Refuse fan commands on hardware the EC fan map was not measured on.
 
+    Power (`profile`, `boost`, `watch`), `doctor` and `probe` stay available:
+    they use ryzen_smu/ryzenadj and sysfs, not the EC fan setpoints.
     OMENCTL_DMI_DIR only exists so the refusal can be tested without such a
     machine; it is not a way around the check."""
     ok, product, board = model_supported()
     if ok:
         return
     sys.exit(
-        "omenctl: refusing to run. It writes embedded-controller registers whose "
-        "layout was measured only on the %s*xxx (board %s).\n"
+        "omenctl: `%s` needs a verified fan board. The EC fan map was measured "
+        "only on the %s*xxx (board %s).\n"
         "  this machine: product=%r board=%r\n"
-        "On another model the same bytes can mean something else. If you own a "
-        "%s*xxx with a different board and want it supported, open an issue with:\n"
+        "Power and monitoring still work: `sudo omenctl profile ...`, "
+        "`sudo omenctl boost ...`, `sudo omenctl probe`.\n"
+        "To report this board, run `sudo omenctl probe` and open an issue with "
+        "its output plus:\n"
         "  cat /sys/class/dmi/id/{product_name,board_name,bios_version}"
-        % (SUPPORTED_PRODUCT, "/".join(SUPPORTED_BOARDS), product, board,
-           SUPPORTED_PRODUCT))
+        % (cmd, SUPPORTED_PRODUCT, "/".join(SUPPORTED_BOARDS), product, board))
+
+
+def cmd_probe(args):
+    """Read-only capability report: what this board can use.
+
+    It never writes the EC, the SMU or an EFI variable. Intended for support
+    requests on boards that are not fan-verified yet.
+    """
+    fan_ok, product, board = model_supported()
+    lim = pm_limit_values()
+    ryzenadj = shutil.which("ryzenadj")
+    pci = dgpu_pci()
+    driver = dgpu_driver()
+    iface = wifi_iface()
+    profile = sysfs("/sys/firmware/acpi/platform_profile")
+    ec = sysfs("/sys/module/ec_sys/parameters/write_support")
+    bat = power_supply("Battery")
+    data = {
+        "model": product or "?",
+        "board": board or "?",
+        "bios": sysfs("/sys/class/dmi/id/bios_version", "?"),
+        "fan_control": bool(fan_ok),
+        "power": bool(lim) and bool(ryzenadj),
+        "ryzen_smu": bool(lim),
+        "ryzenadj": ryzenadj,
+        "dgpu": driver,
+        "dgpu_pci": pci,
+        "wifi": iface,
+        "platform_profile": profile,
+        "ec_sys": ec,
+        "battery": bat,
+    }
+    data["verdict"] = (
+        "full (fans + power)" if data["fan_control"] and data["power"]
+        else "power + monitoring" if data["power"]
+        else "monitoring only")
+    if args.json:
+        print(json.dumps(data, sort_keys=True))
+        return 0
+    print("model:  %s" % data["model"])
+    print("board:  %s" % data["board"])
+    print("bios:   %s" % data["bios"])
+    print("fan control: %s" % (
+        "yes (verified %s)" % data["board"] if fan_ok
+        else "no (board not verified; fan commands are disabled)"))
+    if data["power"]:
+        print("power:  yes (ryzen_smu + %s)" % ryzenadj)
+    elif data["ryzen_smu"]:
+        print("power:  partial (PM table readable, ryzenadj missing)")
+    elif ryzenadj:
+        print("power:  partial (ryzenadj %s, PM table unreadable)" % ryzenadj)
+    else:
+        print("power:  no (need ryzen_smu and ryzenadj)")
+    print("dgpu:   %s%s" % (driver or "none", " (%s)" % pci if pci else ""))
+    print("wifi:   %s" % (iface or "none"))
+    print("platform_profile: %s" % (profile or "not exposed"))
+    print("ec_sys: %s" % (ec or "not loaded"))
+    if bat:
+        print("battery: %s %s%% %s" % (
+            bat, read_int(bat + "/capacity"), sysfs(bat + "/status", "?")))
+    print("verdict: %s" % data["verdict"])
+    if not fan_ok:
+        print()
+        print("fan control is board-gated; run `sudo omenctl probe --json` and "
+              "open an issue with it plus:")
+        print("  cat /sys/class/dmi/id/{product_name,board_name,bios_version}")
+    return 0
 
 
 def cmd_doctor(_args):
@@ -2817,16 +2896,20 @@ def cmd_doctor(_args):
             warns += 1
         print("[%s] %-18s %s" % (tag, label, detail))
 
-    ok, product, board = model_supported()
-    line("OK" if ok else "FAIL", "model", "%s / %s" % (product or "?", board or "?"))
+    fan_ok, product, board = model_supported()
+    line("OK" if fan_ok else "WARN", "model",
+         "%s / %s%s" % (product or "?", board or "?",
+                        "" if fan_ok else " (power-only; fan control not verified)"))
     bios = sysfs("/sys/class/dmi/id/bios_version", "?")
     line("OK" if bios != "?" else "WARN", "bios", bios)
 
     param = sysfs("/sys/module/ec_sys/parameters/write_support")
     if param is None:
-        line("FAIL", "ec_sys", "not loaded (modprobe ec_sys write_support=1)")
+        line("FAIL" if fan_ok else "WARN", "ec_sys",
+             "not loaded (modprobe ec_sys write_support=1)")
     elif param != "Y":
-        line("FAIL", "ec_sys", "write_support=%s (need Y)" % param)
+        line("FAIL" if fan_ok else "WARN", "ec_sys",
+             "write_support=%s (need Y)" % param)
     else:
         line("OK", "ec_sys", "write_support=Y")
     try:
@@ -2835,7 +2918,9 @@ def cmd_doctor(_args):
             temp = os.pread(fd, 1, CPU_TEMP)[0]
         finally:
             os.close(fd)
-        line("OK", "EC read", "0x%02X = %d C" % (CPU_TEMP, temp))
+        line("OK" if fan_ok else "WARN", "EC access",
+             "0x%02X = %d C" % (CPU_TEMP, temp) if fan_ok
+             else "readable (offset unverified)")
     except (OSError, IndexError) as e:
         line("FAIL", "EC read", str(e))
     try:
@@ -2843,7 +2928,7 @@ def cmd_doctor(_args):
         os.close(fd)
         line("OK", "EC write", "O_RDWR accepted")
     except OSError as e:
-        line("FAIL", "EC write", str(e))
+        line("FAIL" if fan_ok else "WARN", "EC write", str(e))
 
     lim = pm_limit_values()
     if lim:
@@ -2935,35 +3020,51 @@ def cmd_doctor(_args):
          "power-profiles-daemon", ppd)
 
     running = daemon_running()
-    line("OK" if running else "WARN", "fan daemon",
-         "running" if running else "not running")
-    try:
-        rig = Rig(0)
+    if running and not fan_ok:
+        line("WARN", "fan daemon",
+             "running, but fan control is not verified on this board")
+    else:
+        line("OK" if running else "WARN", "fan daemon",
+             "running" if running else "not running")
+    if not fan_ok:
+        hp = hwmon_dir("hp")
+        k10 = hwmon_dir("k10temp")
+        fan1 = read_int(hp + "/fan1_input") if hp else None
+        fan2 = read_int(hp + "/fan2_input") if hp else None
+        tctl = read_int(k10 + "/temp1_input") if k10 else None
+        line("OK" if (hp or k10) else "WARN", "fans (hwmon)",
+             "fan1=%s fan2=%s  Tctl=%s" % (
+                 fan1 if fan1 is not None else "?",
+                 fan2 if fan2 is not None else "?",
+                 "%.0f C" % (tctl / 1000.0) if tctl is not None else "?"))
+    else:
         try:
-            cpu, gpu, regs = rig.temps()
-            rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
-                    for i in (1, 2)]
-            cduty = "EC" if regs[0] == RESET_VALUE else "%d%%" % regs[0]
-            gduty = "EC" if regs[1] == RESET_VALUE else "%d%%" % regs[1]
-            line("OK", "fans", "CPU %.0fC %s %s rpm | GPU %.0fC %s %s rpm" % (
-                cpu, cduty, rpms[0] if rpms[0] is not None else "?",
-                gpu, gduty, rpms[1] if rpms[1] is not None else "?"))
-            for name, setp, rpm in (("cpu", regs[0], rpms[0]),
-                                    ("gpu", regs[1], rpms[1])):
-                if setp != RESET_VALUE and setp >= 30 and not rpm:
-                    line("WARN", "fan %s" % name,
-                         "setpoint %d%% but rpm=%s (stall?)" % (setp, rpm))
-            cap = battery_capacity(rig)
-            if cap:
-                line("OK", "battery health", "%.1f / %.1f Wh (%.0f%%)" % (
-                    cap[1], cap[0], 100.0 * cap[1] / cap[0]))
-            abe = battery_extender(rig)
-            line("OK" if abe is not None else "WARN", "battery extender",
-                 "on" if abe else "off" if abe is not None else "unreadable")
-        finally:
-            rig.close()
-    except OSError as e:
-        line("WARN", "fans", "EC read failed: %s" % e)
+            rig = Rig(0)
+            try:
+                cpu, gpu, regs = rig.temps()
+                rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
+                        for i in (1, 2)]
+                cduty = "EC" if regs[0] == RESET_VALUE else "%d%%" % regs[0]
+                gduty = "EC" if regs[1] == RESET_VALUE else "%d%%" % regs[1]
+                line("OK", "fans", "CPU %.0fC %s %s rpm | GPU %.0fC %s %s rpm" % (
+                    cpu, cduty, rpms[0] if rpms[0] is not None else "?",
+                    gpu, gduty, rpms[1] if rpms[1] is not None else "?"))
+                for name, setp, rpm in (("cpu", regs[0], rpms[0]),
+                                        ("gpu", regs[1], rpms[1])):
+                    if setp != RESET_VALUE and setp >= 30 and not rpm:
+                        line("WARN", "fan %s" % name,
+                             "setpoint %d%% but rpm=%s (stall?)" % (setp, rpm))
+                cap = battery_capacity(rig)
+                if cap:
+                    line("OK", "battery health", "%.1f / %.1f Wh (%.0f%%)" % (
+                        cap[1], cap[0], 100.0 * cap[1] / cap[0]))
+                abe = battery_extender(rig)
+                line("OK" if abe is not None else "WARN", "battery extender",
+                     "on" if abe else "off" if abe is not None else "unreadable")
+            finally:
+                rig.close()
+        except OSError as e:
+            line("WARN", "fans", "EC read failed: %s" % e)
 
     print()
     print("doctor: %d failure(s), %d warning(s)" % (fails, warns))
@@ -2973,12 +3074,17 @@ def cmd_doctor(_args):
 def main():
     ap = argparse.ArgumentParser(
         prog="omenctl",
-        description="Fans and power for the HP OMEN 15 (design notes: see the "
-                    "top of omenctl.py and ../ec-map.md).")
+        description="Fans and power for HP OMEN laptops: fan control is "
+                    "board-gated; power profiles and monitoring are portable. "
+                    "(Design notes: see the top of omenctl.py.)")
     sub = ap.add_subparsers(dest="cmd", required=True, title="commands",
                             metavar="COMMAND")
     p = sub.add_parser("doctor", help="read-only self-check: model, EC, SMU, dGPU, WiFi, units")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("probe", help="read-only capability report for this board")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_probe)
 
     p = sub.add_parser("status", help="fans, power, battery (-w: live view)")
     p.add_argument("-w", "--watch", action="store_true",
@@ -3030,10 +3136,10 @@ def main():
     p.set_defaults(func=cmd_reset)
 
     args = ap.parse_args()
-    if model_check_required(args):  # the doctor reports the model; reset --raw is the release
-        check_model()
+    if command_needs_fan_board(args):  # reset --raw is the emergency release
+        check_fan_board(args.cmd)
     if os.geteuid() != 0:
-        sys.exit("root needed for the EC io file")
+        sys.exit("root needed for the EC fan map, ryzenadj and the cpufreq writes")
     return args.func(args) or 0
 
 

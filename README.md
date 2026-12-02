@@ -2,15 +2,22 @@
 
 [![test](https://github.com/ismail-bahloul/omenctl/actions/workflows/test.yml/badge.svg)](https://github.com/ismail-bahloul/omenctl/actions/workflows/test.yml)
 
-Fans and power modes for the **HP OMEN Laptop 15-en1xxx** (Ryzen 7 5800H,
-RTX 3070; verified on DMI board `88D2`), as one small tool. It replaces
-`nbfc_service` and the `power-profile*` scripts.
+Fans and power for the **HP OMEN Laptop 15-en1xxx** (Ryzen 7 5800H, RTX 3070;
+fan control verified on DMI board `88D2`), as one small tool. It replaces
+`nbfc_service` and the `power-profile*` scripts. Fan control is board-gated;
+power profiles and monitoring are portable to other AMD OMEN boards.
 
-> **Hardware-specific, and it writes embedded-controller (EC) registers.**
-> The EC offsets, the fan setpoints (`0x2C`/`0x2D`), the temperature bytes and
-> the battery registers were measured on this model only. On another OMEN the
-> same bytes can mean something else. `omenctl` refuses to run unless the DMI
-> matches a verified board, and prints what it found. Do not bypass that check.
+> **Fan control is hardware-specific, and it writes embedded-controller (EC)
+> registers.** The EC offsets, the fan setpoints (`0x2C`/`0x2D`), the
+> temperature bytes and the battery registers were measured on this model only.
+> On another OMEN the same bytes can mean something else. `omenctl` therefore
+> refuses **fan** commands unless the DMI matches a verified board, and prints
+> what it found. Do not bypass that check.
+>
+> **Power and monitoring are portable.** `profile`, `boost`, `watch`, `doctor`
+> and `probe` use `ryzen_smu`/`ryzenadj`, sysfs and `nvidia-smi`; they do not
+> touch the EC fan map and work on other AMD OMEN boards. `status` and `tui`
+> are still fan-centric and gated for now.
 >
 > The fan setpoints are a latch: a dead writer leaves them frozen. Every stop
 > path therefore writes `255`, which hands the fans back to the EC's own
@@ -20,10 +27,10 @@ RTX 3070; verified on DMI board `88D2`), as one small tool. It replaces
 ## Requirements
 
 - root, systemd, Python 3
-- `ec_sys` with `write_support=1` (the wrapper modprobes it)
-- `ryzenadj` (CPU power limits)
-- `ryzen_smu` (SMU drift watcher; optional for the fan daemon)
-- `nvidia-smi` (dGPU clock lock; optional, skipped when the dGPU is on
+- `ec_sys` with `write_support=1` (fan commands)
+- `ryzenadj` (power commands)
+- `ryzen_smu` (power commands; the SMU drift watcher)
+- `nvidia-smi` (power/dGPU clock lock; optional, skipped when the dGPU is on
   `vfio-pci`)
 
 ## Install
@@ -41,6 +48,10 @@ This installs:
 and enables/starts the fan daemon. The fans move from the EC's own curve to the
 tuned curve in `omenctl.py`.
 
+On a board that is not fan-verified, the installer leaves the fan daemon
+disabled and the power/probe commands usable; run `sudo omenctl probe` to see
+what this board supports.
+
 The power-profile units (`omenctl-profile.service`, `omenctl-profile.timer`,
 `omenctl-watch.service`) are shipped by the accompanying dotfiles; this repo
 provides the governor binary and the fan daemon unit they call.
@@ -48,6 +59,7 @@ provides the governor binary and the fan daemon unit they call.
 ## Usage
 
 ```sh
+sudo omenctl probe                                      # read-only: what this board supports
 sudo omenctl status -w                                  # live: fans, power, battery
 sudo omenctl profile auto|quiet|eco|perf                # power mode
 sudo omenctl boost on|off                               # switch auto/quiet
@@ -55,6 +67,20 @@ sudo omenctl fan cpu|gpu|all 0-100|auto                 # manual fan speed
 sudo omenctl tui                                        # live TUI with faders
 sudo omenctl start|stop|restart|enable|disable          # the fan daemon
 ```
+
+## Capabilities
+
+| Capability | Commands | Boards |
+|---|---|---|
+| fan control | `fan`, `curve`, `tui`, `status`, `start`/`stop`, `run` | a verified fan map only (`88D2`) |
+| power | `profile`, `boost`, `watch` | any board with `ryzen_smu` + `ryzenadj` |
+| monitoring | `doctor`, `probe` | any board |
+| dGPU | part of `profile` | any board with NVIDIA |
+
+`sudo omenctl probe` prints which of these this machine supports, in text or
+`--json`; it is the report to attach to an issue for a new board.
+
+## Modes
 
 Modes (the chosen one is stored in `/var/lib/omenctl/mode` and survives
 reboots and sleeps):
