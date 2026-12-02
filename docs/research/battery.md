@@ -1,28 +1,27 @@
-# Batterie : ce que l'EC expose, et ce que l'OS ne voit pas
+# Battery: what the EC exposes, and what the OS cannot see
 
-Trois choses différentes se cachent derrière « contrôle de la charge » sur
-cette machine :
+Three different things hide behind "charge control" on this machine:
 
-1. les **capacités** que l'EC publie ;
-2. **`MBDC`**, un registre qui arrête la charge ;
-3. **`SHEN`**, le bit derrière l'option BIOS *Adaptive Battery Extender*.
+1. the **capacities** the EC publishes;
+2. **`MBDC`**, a register that stops charging;
+3. **`SHEN`**, the bit behind the BIOS *Adaptive Battery Extender* option.
 
-Ce ne sont pas les mêmes leviers. Le troisième est le seul qui tient un
-plafond ; le deuxième arrête la charge mais ne la maintient pas ; le premier
-explique pourquoi l'OS ne peut pas voir le plafond.
+They are not the same lever. The third is the only one that holds a cap; the
+second stops charging but does not maintain it; the first explains why the OS
+cannot see the cap.
 
-## Les capacités
+## Capacities
 
-| EC | Champ | u16 LE | Sens |
+| EC | Field | u16 LE | Meaning |
 |---|---|---|---|
-| `0x70` | `BADC` | 6 140 | capacité design, mAh |
-| `0x72` | `BFCC` | 5 491 | capacité pleine, mAh |
-| `0x74` | `BADV` | 11 550 | tension design, mV |
+| `0x70` | `BADC` | 6140 | design capacity, mAh |
+| `0x72` | `BFCC` | 5491 | full-charge capacity, mAh |
+| `0x74` | `BADV` | 11550 | design voltage, mV |
 
-À 11,55 V, ça donne **70,92 Wh** de design et **63,42 Wh** de pleine après un
-cycle complet — le pack est un 70,9 Wh, et l'OS ne voit que le second nombre.
+At 11.55 V that is **70.92 Wh** design and **63.42 Wh** full after a complete
+cycle — the pack is a 70.9 Wh unit, and the OS only sees the second number.
 
-Pourquoi ? Le firmware copie `BFCC` dans **les deux** champs :
+Why? The firmware copies `BFCC` into **both** fields:
 
 ```
 Local5  = EC.BFCC
@@ -30,33 +29,30 @@ PBIF[1] = Local5   // DesignCapacity
 PBIF[2] = Local5   // LastFullChargeCapacity
 ```
 
-Donc `energy_full == energy_full_design` dans sysfs ne veut pas dire « zéro
-usure ». Ça veut dire que le firmware a recopié une seule valeur dans les deux
-cases. La vraie capacité design est déclarée (`BADC`) puis jamais exportée.
-C'est pour ça qu'aucun outil userspace ne peut voir un plafond BIOS : il ne voit
-que 100 % d'un nombre déjà plafonné.
+So `energy_full == energy_full_design` in sysfs does not mean "zero wear". It
+means the firmware copied one value into both boxes. The real design capacity
+(`BADC`) is declared and then never exported. That is why no userspace tool can
+see a BIOS charge cap: it only sees 100 % of an already-capped number.
 
-Sur mon pack, `full / design` a valu **89,4 %** juste après un cycle complet
-avec l'option BIOS désactivée, **82,6 %** avant ce cycle. La différence :
-environ 6,8 points étaient le plafond ABE, environ 10,6 points sont l'usure du
-pack (compteur de cycles autour de 131 à ce moment-là). Désactiver l'option a
-rendu environ **+4,8 Wh**.
+On my pack, `full / design` was **89.4 %** right after a complete cycle with the
+BIOS option disabled, and **82.6 %** before that cycle. The difference: about
+6.8 points were the ABE cap, about 10.6 points are pack wear (cycle count around
+131 at that time). Disabling the option gave back about **4.8 Wh**.
 
-Au dernier relevé de ce carnet, l'option était réactivée et `BFCC` tournait
-autour de **58,2 Wh**, soit 82 % du design, avec 139 cycles. La valeur bouge
-avec l'état de l'option et la calibration de la jauge, pas seulement avec
-l'usure.
+At the last sample in this notebook, the option was back on and `BFCC` was
+around **58.2 Wh**, or 82 % of design, with 139 cycles. The value moves with the
+option state and gauge calibration, not only with wear.
 
-## `SHEN` : le plafond qui tient
+## `SHEN`: the cap that holds
 
-L'option BIOS *Adaptive Battery Extender* est exposée par le firmware sous le
-nom `ABES`, et `ABES` n'est rien d'autre que :
+The BIOS option *Adaptive Battery Extender* is exposed by the firmware as
+`ABES`, which is just:
 
 ```
 Method (ABES, 0, NotSerialized) { Local0 = Zero; Local0 = EC0.SHEN; Return (Local0) }
 ```
 
-`SHEN` est le bit 7 de l'octet EC **`0xC5`**. Le même octet porte `SHB1`..`SHB4`,
+`SHEN` is bit 7 of EC byte **`0xC5`**. The same byte carries `SHB1`..`SHB4`,
 `SHOK`, `SHFL`, `SHNP`.
 
 ```
@@ -64,104 +60,101 @@ EC 0xC5 = 0x80   ->  SHEN = 1
 \_SB.WMID.ABES -> 0x1   ("Activated")
 ```
 
-Quand l'option est active, l'EC baisse `BFCC` : le pack se charge à un « Full »
-plus petit, et l'OS ne peut pas faire la différence.
+When the option is active, the EC lowers `BFCC`: the pack charges to a smaller
+"Full", and the OS cannot tell the difference.
 
-**C'est en lecture seule depuis Linux.** L'EC réaffirme la valeur du setup,
-dans les deux sens :
-
-```
-option on    écriture 0xC5=0x00  ->  t=0,00 s 0x00    t=0,15 s 0x80 (SHEN=1)
-option off   écriture 0xC5=0x80  ->  t=0,00 s 0x80    t<=0,7 s 0x00 (SHEN=0)
-```
-
-Une écriture qui se relit n'est pas une écriture qui a pris. Changer l'option
-demande le setup BIOS (offset 318) ou le chemin WMI d'écriture BIOS de HP, qui
-passe par le SMM.
-
-## `MBDC` : arrêter la charge, pas tenir un niveau
-
-HP expose deux méthodes WMI dans le DSDT :
+**It is read-only from Linux.** The EC re-asserts the setup value in both
+directions:
 
 ```
-Method (GBCC, 0, Serialized)      // lit
-Method (SBCC, 4, Serialized)      // écrit
+option on    write 0xC5=0x00  ->  t=0.00 s 0x00    t=0.15 s 0x80 (SHEN=1)
+option off   write 0xC5=0x80  ->  t=0.00 s 0x80    t<=0.7 s 0x00 (SHEN=0)
 ```
 
-Elles opèrent sur `EC0.MBDC`, avec `MBTS` (batterie utilisable) et `ADPP`
-(secteur présent) comme gardes. Ici, `MBDC` est à l'offset `0xA6` ; OmenMon
-annonce `0xA5`, et comme les deux lisent `0x00`, l'écart d'un octet n'est pas
-tranché. `SBCC` sait écrire deux encodages différents pour la même intention :
+A write that reads back is not a write that took. Changing the option requires
+the BIOS setup (offset 318) or HP's WMI BIOS-write path, which goes through SMM.
+
+## `MBDC`: stop charging, not hold a level
+
+HP exposes two WMI methods in the DSDT:
+
+```
+Method (GBCC, 0, Serialized)      // read
+Method (SBCC, 4, Serialized)      // write
+```
+
+They operate on `EC0.MBDC`, with `MBTS` (battery usable) and `ADPP` (AC present)
+as guards. Here, `MBDC` is at offset `0xA6`; OmenMon says `0xA5`, and since both
+read `0x00`, the one-byte difference is unresolved. `SBCC` knows two different
+encodings for the same intent:
 
 | | `Arg0 = 0` | `Arg0 = 0x63` |
 |---|---|---|
-| effacer le plafond | `MBDC &= 0xE0` | `MBDC &= 0xE0` |
+| clear the cap | `MBDC &= 0xE0` | `MBDC &= 0xE0` |
 | mode 1 | `MBDC = (MBDC & 0xF9) \| 0x09` | `MBDC = (MBDC & 0xFA) \| 0x0A` |
 | mode 2 | `MBDC = (MBDC & 0xFA) \| 0x0A` | `MBDC = (MBDC & 0xFC) \| 0x0C` |
 
-Après une écriture, la méthode attend le bit de complétion `MBDC & 0x10`, avec
-un `Sleep(100 ms)` dans une boucle. Donc le firmware lui-même confirme que
-l'écriture est arrivée.
+After a write, the method waits for the completion bit `MBDC & 0x10`, with a
+`Sleep(100 ms)` in a loop. So the firmware itself confirms that the write
+landed.
 
-Côté lecture, `GBCC` renvoie un enum à quatre états : `0` = aucun contrôle,
-`1`, `2`, `3` (qui correspond à `MBDC & 7 == 4`). Le mode n'est reconnu que si
-`MBDC` a les bits `0x18` à 1.
+On read, `GBCC` returns a four-state enum: `0` = no control, `1`, `2`, `3`
+(which corresponds to `MBDC & 7 == 4`). The mode is only recognised when `MBDC`
+has bits `0x18` set.
 
-### Ce que le mode 2 fait vraiment
+### What mode 2 really does
 
-Écriture de `MBDC = 0x0A`, puis lecture une fois par seconde :
-
-```
-pas de plafond   MBDC=0x00  status=Full          (6/6)
-mode 2           MBDC=0x1a  status=Discharging   (10/10)
-retour           MBDC=0x00  status=Full          (6/6)
-```
-
-Le firmware le confirme aussi :
+Write `MBDC = 0x0A`, then read once per second:
 
 ```
-MBDC = 0x00   GBCC = {0x00, ...}   aucun contrôle
+no cap    MBDC=0x00  status=Full          (6/6)
+mode 2    MBDC=0x1a  status=Discharging   (10/10)
+revert    MBDC=0x00  status=Full          (6/6)
+```
+
+The firmware confirms it too:
+
+```
+MBDC = 0x00   GBCC = {0x00, ...}   no control
 MBDC = 0x1a   GBCC = {0x02, ...}   mode 2
-MBDC = 0x00   GBCC = {0x00, ...}   aucun contrôle
+MBDC = 0x00   GBCC = {0x00, ...}   no control
 ```
 
-Mais laissé en place sur secteur, le pack **se décharge** :
+But left in place on AC, the pack **discharges**:
 
 ```
 12:05  80 %  Discharging 0x1a
 12:13  70 %  Discharging 0x1a
 12:20  60 %  Discharging 0x1a
-12:26  55 %  Discharging 0x1a   (test arrêté là)
+12:26  55 %  Discharging 0x1a   (test stopped here)
 ```
 
-Il ne plafonne pas, et la charge ne reprend pas. Donc le mode 2, tel que testé,
-c'est **« arrête de charger »**, pas « tiens à 60 % ». Un plafond à 50 % ou en
-dessous ne peut pas être exclu par ce test, mais rien ne l'a montré.
+It does not plateau, and charging does not resume. So mode 2, as tested, is
+**"stop charging"**, not "hold at 60 %". A cap at 50 % or below cannot be
+excluded by this run, but nothing showed one.
 
-Le mode 3 (`0x0C`), lui, est **inerte à 100 %** : neuf minutes avec `status=Full`
-et `energy-rate` à 0 W. Il n'arrête pas la charge depuis un pack plein. La
-question « est-ce qu'il plafonne une charge *commencée plus bas* ? » reste
-ouverte.
+Mode 3 (`0x0C`) is **inert at 100 %**: nine minutes with `status=Full` and
+`energy-rate` at 0 W. It does not stop charging from a full pack. Whether it
+caps a charge *started from below* remains open.
 
-### Ce qui est réversible, et ce qui ne persiste pas
+### What is reversible, and what does not persist
 
-- `MBDC` vit dans la RAM de l'EC. Il est effacé au cold boot.
-- L'EC l'efface aussi lors d'une transition secteur : observé à `0x1a` sur
-  batterie, puis `0x00` une fois le chargeur rebranché.
-- Pour cette raison, rien n'est automatisé au boot. Réappliquer « arrête de
-  charger » à chaque démarrage donnerait un laptop qui ne charge jamais.
-- L'effacement (`MBDC = 0x00`, ou `MBDC &= 0xE0`) restaure la charge
-  immédiatement.
+- `MBDC` lives in EC RAM. It is cleared on a cold boot.
+- The EC also clears it on an AC transition: observed at `0x1a` on battery, then
+  `0x00` once the charger was plugged back in.
+- For that reason, nothing is automated at boot. Re-applying "stop charging" on
+  every start would give a laptop that never charges.
+- Clearing it (`MBDC = 0x00`, or `MBDC &= 0xE0`) restores charging immediately.
 
-C'est un outil manuel, pas un daemon.
+It is a manual tool, not a daemon.
 
-## La différence avec le BIOS
+## The difference from the BIOS
 
-Le plafond du BIOS (*Adaptive Battery Extender*) ne décharge rien : il baisse
-`BFCC`, la capacité pleine rapportée. `MBDC` arrête la charge. Ce sont deux
-mécanismes différents, et il ne faut pas les confondre.
+The BIOS cap (*Adaptive Battery Extender*) does not discharge anything: it
+lowers `BFCC`, the reported full capacity. `MBDC` stops charging. They are two
+different mechanisms, and they should not be confused.
 
-## Reproduire la partie lecture seule
+## Reproduce the read-only part
 
 ```sh
 call() { printf '%s' "$1" > /proc/acpi/call; cat /proc/acpi/call; }
@@ -170,8 +163,7 @@ sudo sh -c "$(declare -f call); call '\\_SB.PCI0.SBRG.EC0.MBDC'"
 sudo sh -c "$(declare -f call); call '\\_SB.WMID.GBCC'"
 ```
 
-Pour lire `SBCC` et comprendre le mapping des arguments, il faut désassembler
-le DSDT :
+To read `SBCC` and understand the argument mapping, disassemble the DSDT:
 
 ```sh
 cp /sys/firmware/acpi/tables/DSDT /tmp/DSDT.aml
@@ -179,9 +171,9 @@ iasl -d /tmp/DSDT.aml
 grep -n 'Method (SBCC' -A 110 /tmp/DSDT.dsl
 ```
 
-## Prudence
+## Careful
 
-Écrire `MBDC` touche un registre EC vivant, sur la batterie. La valeur de
-retour est connue (`0x00`) et testée, mais ce n'est pas un jouet. Si tu écris
-ton propre outil : lis avant, écris, attends le bit `0x10`, relis `GBCC`, et
-prévois toujours le chemin de retour.
+Writing `MBDC` touches a live EC register on the battery. The revert value is
+known (`0x00`) and tested, but this is not a toy. If you write your own tool:
+read first, write, wait for bit `0x10`, read `GBCC` again, and always keep the
+way back.

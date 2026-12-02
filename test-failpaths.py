@@ -5,7 +5,7 @@ These are the paths the safety contract depends on but that cannot be provoked o
 the real machine without risk: EC read failures, critical temperatures, EC write
 failures, and the clean stop.
 
-    python3 omenctl/test_failpaths.py
+    python3 test-failpaths.py
 """
 import contextlib
 import importlib.util

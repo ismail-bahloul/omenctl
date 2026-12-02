@@ -1,95 +1,94 @@
-# Ce que cette machine sait faire — version courte
+# What this machine can do — short version
 
-Le résumé utilisateur de tout ce qui a été mesuré sur mon `15-en1xxx`
-(`88D2`, Ryzen 7 5800H, RTX 3070 Mobile). Les détails et les preuves sont dans
-les autres pages.
+A user-facing summary of everything measured on my `15-en1xxx` (`88D2`, Ryzen 7
+5800H, RTX 3070 Mobile). Details and evidence are in the other pages.
 
-Légende : ✅ possible · 🟡 partiel ou lecture seule · 🔴 refusé.
+Legend: ✅ works · 🟡 partial or read-only · 🔴 refused.
 
-## En 30 secondes
+## In 30 seconds
 
-| Je veux… | Outil | Verdict |
+| I want to… | Tool | Verdict |
 |---|---|---|
-| Moins chauffer / moins de bruit | `omenctl` (courbe ventilos) + `ryzenadj` (limites) | ✅ |
-| Plus de performance CPU | `ryzenadj` (STAPM / PPT / TDC / EDC) | ✅ (sauf undervolt) |
-| Économiser la batterie | profil `eco` / `battery`, verrouillage fréquence dGPU | ✅ |
-| Éteindre le GPU dédié | RTD3 / `D3cold` | ✅ (mais pas déterministe) |
-| Undervolter le CPU | — | 🔴 refus du SMU |
-| Undervolter le GPU | — | 🔴 non exposé (vBIOS) |
-| Lire l'EC, les capteurs, les ventilos | `ec_sys`, `hp-wmi`, `omenctl status` | ✅ |
-| Changer le RGB du clavier | — | 🔴 |
-| Plafonner la charge batterie | BIOS : *Adaptive Battery Extender* (lecture seule depuis l'OS) | 🟡 / 🔴 |
-| Modifier ou flasher le BIOS | — | 🔴 |
+| Run cooler / quieter | `omenctl` (fan curve) + `ryzenadj` (limits) | ✅ |
+| More CPU performance | `ryzenadj` (STAPM / PPT / TDC / EDC) | ✅ (no undervolt) |
+| Save battery | `eco` / `battery` profile, dGPU clock lock | ✅ |
+| Power the dGPU down | RTD3 / `D3cold` | ✅ (not deterministic) |
+| Undervolt the CPU | — | 🔴 SMU refusal |
+| Undervolt the dGPU | — | 🔴 not exposed (vBIOS) |
+| Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | ✅ |
+| Change keyboard RGB | — | 🔴 |
+| Cap battery charging | BIOS: *Adaptive Battery Extender* (read-only from the OS) | 🟡 / 🔴 |
+| Modify or flash the BIOS | — | 🔴 |
 
-## CPU et SMU
+## CPU and SMU
 
-| Ce que je peux faire | État | Détail |
+| What I can do | State | Detail |
 |---|---|---|
-| Écrire STAPM / PPT-fast / PPT-slow / Tctl | ✅ | via `ryzenadj` ; un `platform_profile` les réinitialise → un watcher réapplique le profil (délai minimal de 3 s) |
-| Lire ce que fait le SMU | ✅ | table PM : 9 limites + 9 valeurs live en un `read()` |
-| Busy % et fréquence par cœur | ✅ | confirmé contre `perf` à moins de 0,3 % |
-| Lire les registres SMN et la mailbox SMU | ✅ | `smn`, `mp1_smu_cmd` |
-| Écrire via la couche SMU brute | ✅ | `SetStapmLimit`, même chemin que `ryzenadj` |
-| Undervolt / Curve Optimizer | 🔴 | le SMU refuse toute la famille OC/CO, sur les deux OS |
+| Write STAPM / PPT-fast / PPT-slow / Tctl | ✅ | via `ryzenadj`; a `platform_profile` write resets them → the watcher re-applies the profile (minimum 3 s) |
+| Read what the SMU is doing | ✅ | PM table: 9 limits + 9 live values in one `read()` |
+| Per-core busy % and clock | ✅ | checked against `perf` to under 0.3 % |
+| Read SMN registers and the SMU mailbox | ✅ | `smn`, `mp1_smu_cmd` |
+| Write through the raw SMU layer | ✅ | `SetStapmLimit`, the same path as `ryzenadj` |
+| Undervolt / Curve Optimizer | 🔴 | the SMU refuses the whole OC/CO family, on both OSes |
 
-Voir [`power-limits.md`](power-limits.md).
+See [`power-limits.md`](power-limits.md).
 
-## EC et ventilos
+## EC and fans
 
-| Ce que je peux faire | État | Détail |
+| What I can do | State | Detail |
 |---|---|---|
-| Atteindre n'importe quel octet EC | ✅ | `ec_sys`, `hp-wmi`, et un pont ACPI |
-| Écrire des registres EC | 🟡 | mesuré **par registre** : certains tiennent, d'autres reviennent en ~100–150 ms, d'autres ne prennent jamais |
-| Cartographier l'EC | ✅ | 18 offsets sur 256 changent ; la plupart sont nommés, `0x59` reste une voie de température non identifiée |
-| Lire la vitesse des ventilos | ✅ | 4 chemins indépendants, croisés au RPM |
-| Contrôler les ventilos | ✅ | `omenctl` (consignes EC + courbe tunée) |
-| Lire les températures | ✅ | EC `0x57` / `0x58` ≈ `Tctl` ; `k10temp` |
-| Mode performance | 🟡 | `HPCM` lisible ; `OCPC` appartient à l'EC |
+| Reach any EC byte | ✅ | `ec_sys`, `hp-wmi`, and an ACPI bridge |
+| Write EC registers | 🟡 | measured **per register**: some hold, some revert in ~100–150 ms, some never take |
+| Map the EC | ✅ | 18 offsets out of 256 move; most are named, `0x59` remains an unidentified temperature channel |
+| Read fan speed | ✅ | 4 independent paths, cross-checked at the RPM level |
+| Control the fans | ✅ | `omenctl` (EC setpoints + tuned curve) |
+| Read temperatures | ✅ | EC `0x57` / `0x58` ≈ `Tctl`; `k10temp` |
+| Performance mode | 🟡 | `HPCM` readable; `OCPC` is EC-owned |
 
-⚠️ Le piège mesuré : si l'écrivain meurt sans reset (`kill -9`) ou si l'on
-écrit sur une carte non vérifiée, l'EC **ne reprend pas** la main. Les ventilos
-se figent. C'est pour ça qu'omenctl a un superviseur, un watchdog et écrit
-`255` à l'arrêt. Voir [`safety.md`](safety.md).
+⚠️ The measured trap: if the writer dies without a reset (`kill -9`), or if you
+write to an unverified board, the EC **does not take over**. The fans freeze.
+That is why omenctl has a supervisor, a watchdog, and writes `255` on exit. See
+[`safety.md`](safety.md).
 
-Voir [`ec-map.md`](ec-map.md).
+See [`ec-map.md`](ec-map.md).
 
-## Batterie
+## Battery
 
-| Ce que je peux faire | État | Détail |
+| What I can do | State | Detail |
 |---|---|---|
-| Lire la capacité réelle | ✅ | EC `BADC` 70,9 Wh vs `BFCC` ≈ 58–63 Wh ; l'OS ne voit que `BFCC` |
-| Lire l'option de charge BIOS | ✅ | *Adaptive Battery Extender* = bit `SHEN` (`0xC5` bit 7) |
-| Changer cette option | 🔴 | appartient à l'EC, réaffirmée en moins d'une seconde |
-| Arrêter la charge (`MBDC`) | 🟡 | réversible, mais **pas un plafond tenu** (pas de plateau) |
-| API `charge_control_*` | 🔴 | absente sur ce modèle |
+| Read the real capacity | ✅ | EC `BADC` 70.9 Wh vs `BFCC` ≈ 58–63 Wh; the OS only sees `BFCC` |
+| Read the BIOS charge option | ✅ | *Adaptive Battery Extender* = `SHEN` (`0xC5` bit 7) |
+| Change that option | 🔴 | EC-owned, re-asserted in under a second |
+| Stop charging (`MBDC`) | 🟡 | reversible, but **not a held cap** (no plateau) |
+| `charge_control_*` API | 🔴 | absent on this model |
 
-Voir [`battery.md`](battery.md).
+See [`battery.md`](battery.md).
 
-## GPU dédié
+## dGPU
 
-| Ce que je peux faire | État | Détail |
+| What I can do | State | Detail |
 |---|---|---|
-| Éteindre la carte (RTD3 / `D3cold`) | ✅ | avec le driver, sans VFIO ; ≈ 7 W gagnés ; 20 s après login, mais 2 boots sur 3 |
-| Échanger latence ↔ conso | ✅ | 1,75 s au premier réveil, 0,018 s ensuite |
-| Verrouiller la fréquence GPU | ✅ | `nvidia-smi --lock-gpu-clocks` ; 80 W → 41 W à 1 000 MHz |
-| Verrouiller la fréquence mémoire | ✅ | `nvidia-smi --lock-memory-clocks` |
-| Limite de puissance | 🔴 | refus du vBIOS (grisé aussi sous Windows) |
-| Offsets de courbe | 🟡 | refusés sous Linux ; mémoire OK sous Windows, cœur sans effet |
-| Tension / courbe V/F | 🔴 | non exposée — c'est un *underclock*, pas un *undervolt* |
+| Power the card down (RTD3 / `D3cold`) | ✅ | with the driver, no VFIO; ≈ 7 W saved; 20 s after login, but 2 of 3 boots |
+| Trade latency for power | ✅ | 1.75 s on the first wake, 0.018 s after |
+| Lock the GPU clock | ✅ | `nvidia-smi --lock-gpu-clocks`; 80 W → 41 W at 1000 MHz |
+| Lock the memory clock | ✅ | `nvidia-smi --lock-memory-clocks` |
+| Power limit | 🔴 | vBIOS refusal (greyed out on Windows too) |
+| Curve offsets | 🟡 | refused on Linux; memory works on Windows, core has no effect |
+| Voltage / V/F curve | 🔴 | not exposed — this is an *underclock*, not an *undervolt* |
 
-Voir [`dgpu.md`](dgpu.md).
+See [`dgpu.md`](dgpu.md).
 
-## Clavier
+## Keyboard
 
-| Ce que je peux faire | État | Détail |
+| What I can do | State | Detail |
 |---|---|---|
-| RGB 4 zones | 🔴 | l'EC publie l'état, mais les écritures ne changent rien |
+| 4-zone RGB | 🔴 | the EC publishes the state, but writes change nothing |
 
-## Ce qui restera fermé
+## What stays closed
 
-| Barrière | Pourquoi |
+| Wall | Why |
 |---|---|
-| Flasher / remplacer le BIOS | vérification de signature et restauration par le firmware |
-| Undervolt CPU / Curve Optimizer | refus du SMU, sur les deux OS |
-| Tension / limite du dGPU | refus du vBIOS |
-| RGB du clavier | appartenant à l'EC, lecture seule côté OS |
+| Flash / replace the BIOS | signature check and firmware recovery |
+| CPU undervolt / Curve Optimizer | SMU refusal, on both OSes |
+| dGPU voltage / limit | vBIOS refusal |
+| Keyboard RGB | EC-owned, read-only from the OS |

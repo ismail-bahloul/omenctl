@@ -7,6 +7,6 @@ uninstall:
 	./uninstall.sh
 
 test:
-	python3 test_failpaths.py
-	python3 test_render.py
-	python3 test_profile.py
+	python3 test-failpaths.py
+	python3 test-render.py
+	python3 test-profile.py

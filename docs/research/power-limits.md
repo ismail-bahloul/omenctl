@@ -1,36 +1,36 @@
-# Limites de puissance : le SMU, pas l'EC
+# Power limits: the SMU, not the EC
 
-Le 5800H (Cezanne) expose ses limites par deux interfaces :
+The 5800H (Cezanne) exposes its limits through two interfaces:
 
-- **lecture** : `/sys/kernel/ryzen_smu_drv/pm_table`, 2 372 octets de
-  `float32`, avec 9 limites et 9 valeurs live en un seul `read()` ;
-- **écriture** : `ryzenadj`, qui envoie des commandes à la mailbox MP1 du SMU.
+- **read**: `/sys/kernel/ryzen_smu_drv/pm_table`, 2372 bytes of `float32`, with
+  9 limits and 9 live values in one `read()`;
+- **write**: `ryzenadj`, which sends commands to the SMU MP1 mailbox.
 
-omenctl lit la première et appelle le second. Il n'écrit jamais dans l'EC pour
-ça — et c'est mesuré, pas supposé : voir le résultat négatif dans
-[`ec-map.md`](ec-map.md#résultat-négatif--les-limites-de-puissance-ne-sont-pas-dans-lec).
+omenctl reads the first and calls the second. It never writes the EC for this,
+and that is measured, not assumed: see the negative result in
+[`ec-map.md`](ec-map.md#negative-result-the-power-limits-are-not-in-the-ec).
 
-## Les profils, en chiffres
+## Profiles, in numbers
 
-Les valeurs ci-dessous sont les cibles que les profils écrivent. Les unités de
-`ryzenadj` sont des mW ; les fréquences, des kHz.
+The values below are the targets the profiles write. `ryzenadj` units are mW;
+frequencies are kHz.
 
-| Profil | STAPM | PPT fast | PPT slow | PPT APU | Tctl | Fréq. max | dGPU |
+| Profile | STAPM | PPT fast | PPT slow | PPT APU | Tctl | Max freq | dGPU |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `ac` | 28 W | 36 W | 28 W | 22 W | 85 °C | 4,47 GHz | 500–1800 MHz |
-| `perf` | 54 W | 65 W | 54 W | 42 W | 90 °C | 4,47 GHz | 500–2100 MHz |
-| `battery` | 15 W | 18 W | 15 W | 15 W | 65 °C | 2,4 GHz | 0–400 MHz |
-| `quiet` | profil `ac` ou `battery` | | | | | boost CPU off (plafond 3,2 GHz) | idem |
-| `eco` | profil `battery`, même sur secteur | | | | | 2,4 GHz | 0–400 MHz |
+| `ac` | 28 W | 36 W | 28 W | 22 W | 85 °C | 4.47 GHz | 500–1800 MHz |
+| `perf` | 54 W | 65 W | 54 W | 42 W | 90 °C | 4.47 GHz | 500–2100 MHz |
+| `battery` | 15 W | 18 W | 15 W | 15 W | 65 °C | 2.4 GHz | 0–400 MHz |
+| `quiet` | `ac` or `battery` envelope | | | | | CPU boost off (3.2 GHz cap) | same |
+| `eco` | `battery` envelope, even on AC | | | | | 2.4 GHz | 0–400 MHz |
 
-Le mode `auto` suit la source : `ac` sur secteur, `battery` sur pile. `quiet`
-prend la même enveloppe que `auto` mais coupe le boost CPU. `eco` garde
-l'enveloppe batterie même branché. Le mode choisi est stocké dans
-`/var/lib/omenctl/mode` et survit aux reboots et aux suspends.
+`auto` follows the power source: `ac` on AC, `battery` on battery. `quiet` uses
+the same envelope as `auto` but disables CPU boost. `eco` keeps the battery
+envelope even when plugged in. The chosen mode is stored in
+`/var/lib/omenctl/mode` and survives reboots and suspends.
 
-Les champs de la table PM utilisés par le watcher :
+PM table fields used by the watcher:
 
-| Offset | Champ |
+| Offset | Field |
 |---|---|
 | `0x00` | `STAPM LIMIT` |
 | `0x08` | `PPT LIMIT FAST` |
@@ -38,76 +38,71 @@ Les champs de la table PM utilisés par le watcher :
 | `0x18` | `PPT LIMIT APU` |
 | `0x40` | `THM LIMIT CORE` (Tctl) |
 
-## Une écriture qui tient, mais pas toute seule
+## A write that holds, but not by itself
 
-`ryzenadj` écrit, puis omenctl **relit la table PM** et compare. Si une valeur
-ne correspond pas, il réessaie une fois, puis sort en erreur. C'est pour ça
-qu'un `omenctl profile perf` peut échouer franchement au lieu de dire « ok »
-sans preuve.
+`ryzenadj` writes, then omenctl **reads the PM table back** and compares. If a
+value does not match, it retries once, then exits with an error. That is why
+`omenctl profile perf` can fail honestly instead of printing "ok" without proof.
 
-Les limites tiennent, sauf dans deux cas mesurés :
+The limits hold, except in two measured cases:
 
-1. **Quelqu'un écrit `platform_profile`.** L'EC réapplique ses propres limites
-   dans la seconde. `omenctl watch` surveille l'attribut avec `inotify` et
-   réapplique le mode stocké dès que ça arrive.
-2. **Dérive sans rien écrire.** Vu 1 à 2 minutes après une application, et
-   après une reprise S3. Invisible pour `inotify`, donc les limites sont
-   pollées toutes les secondes. Le profil n'est réappliqué que si les valeurs
-   ont réellement bougé.
+1. **Something writes `platform_profile`.** The EC re-applies its own limits
+   within a second. `omenctl watch` watches the attribute with `inotify` and
+   re-applies the stored mode as soon as it changes.
+2. **Drift with nothing written.** Seen 1–2 minutes after an apply, and after
+   an S3 resume. Invisible to `inotify`, so the limits are polled every second.
+   The profile is only re-applied when the values actually moved.
 
-Détails du watcher :
+Watcher details:
 
 ```
-inotify sur /sys/class/platform-profile/platform-profile-0/profile
-debounce 0,4 s        # une écriture = MODIFY puis CLOSE_WRITE
-poll 1,0 s            # pour la dérive silencieuse
-réapplication min 3 s # un EC qui clignote ne doit pas faire tourner la boucle
+inotify on /sys/class/platform-profile/platform-profile-0/profile
+debounce 0.4 s        # one write = MODIFY then CLOSE_WRITE
+poll 1.0 s            # for silent drift
+min re-apply 3 s      # a flapping EC must not spin the loop
 ```
 
-Le daemon de ventilos et le watcher sont deux unités séparées. Le premier
-possède `0x2C` / `0x2D`, le second possède les limites SMU. Ils ne se marchent
-pas dessus.
+The fan daemon and the watcher are separate units. The first owns `0x2C` /
+`0x2D`; the second owns the SMU limits. They do not step on each other.
 
-## Undervolt : le mur
+## Undervolting: the wall
 
-Le SMU refuse toute la famille OC / Curve Optimizer, **sur les deux OS**. Ce
-n'est pas un réglage Linux manquant, ni un module à charger : la commande
-n'aboutit pas. Le BIOS expose des menus AMD CBS, mais l'EC HP écrase les
-valeurs d'alimentation ; le chemin `\AOD` (SMM) a été testé et est inerte pour
-une limite de puissance.
+The SMU refuses the whole OC / Curve Optimizer family, **on both OSes**. It is
+not a missing Linux setting or a module to load: the command does not complete.
+The BIOS exposes AMD CBS menus, but the HP EC overwrites the power values; the
+`\AOD` (SMM) path was tested and is inert for a power limit.
 
-Donc, sur cette machine :
+So, on this machine:
 
-- ✅ écrire STAPM / PPT-fast / PPT-slow / Tctl ;
-- ✅ lire ce que le SMU fait ;
-- 🔴 undervolt CPU, Curve Optimizer, tension ;
-- 🔴 limite de puissance du dGPU (refus du vBIOS, voir [`dgpu.md`](dgpu.md)).
+- ✅ write STAPM / PPT-fast / PPT-slow / Tctl;
+- ✅ read what the SMU is doing;
+- 🔴 CPU undervolt, Curve Optimizer, voltage;
+- 🔴 dGPU power limit (vBIOS refusal, see [`dgpu.md`](dgpu.md)).
 
-## Ce qui ne donne rien
+## What does nothing
 
-Deux pistes testées et fermées :
+Two paths tested and closed:
 
-- **`PL4`** lit `0 W` : il n'y a pas de budget package séparé à exploiter.
-- **La limite « base concurrent »** lit `0` : pas de levier de ce côté non
-  plus.
+- **`PL4`** reads `0 W`: there is no separate package budget to exploit.
+- **The "base concurrent" limit** reads `0`: no lever there either.
 
-Sur cette plateforme, le package suit STAPM. Jouer sur les autres champs ne
-crée pas de marge.
+On this platform, the package follows STAPM. Changing the other fields does not
+create headroom.
 
-## Reproduire
+## Reproduce
 
 ```sh
-# lire les limites en cours
+# read the limits in effect
 ryzenadj --info
 
-# le même contenu, brut (float32)
+# the same content, raw (float32)
 xxd /sys/kernel/ryzen_smu_drv/pm_table | head
 
-# appliquer un profil et vérifier
+# apply a profile and verify
 sudo omenctl profile perf
 sudo omenctl status -w
 ```
 
-Un seul écrivain à la fois : si un autre outil applique des limites en même
-temps que `omenctl watch`, vous allez vous bagarrer pour les mêmes champs. Le
-watcher va gagner, mais le résultat sera difficile à lire.
+One writer at a time: if another tool applies limits while `omenctl watch` is
+running, you will fight over the same fields. The watcher will win, but the
+result will be hard to read.

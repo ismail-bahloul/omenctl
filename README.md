@@ -139,12 +139,19 @@ temperature. A step's effect is visible before saving.
 ## Tests
 
 ```sh
-python3 test_failpaths.py    # safety/failure paths, simulated EC
-python3 test_render.py       # headless layout for status and the TUI
+make test
 ```
 
-No hardware and no root: the failure paths and the layout are exercised without
-the real machine.
+or run them directly:
+
+```sh
+python3 test-failpaths.py    # safety/failure paths, simulated EC
+python3 test-render.py       # headless layout for status and the TUI
+python3 test-profile.py      # profile read-back and unit conversion
+```
+
+No hardware and no root: the failure paths, the layout and the profile logic are
+exercised without the real machine.
 
 ## Research
 

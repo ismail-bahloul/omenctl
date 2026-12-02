@@ -1,115 +1,110 @@
-# Le dGPU : fréquence, sommeil, et ce que ça vaut
+# The dGPU: clock, sleep, and what it is worth
 
-La carte est une **RTX 3070 Mobile**, 80 W de TGP, vBIOS `94.04.3D.00.C3`,
-driver NVIDIA `615.71.09`, sur une session Wayland où l'iGPU `amdgpu` affiche.
-Le MUX n'est pas offert (`hp-wmi/gpu_mux_mode` renvoie `EINVAL`), donc tous les
-connecteurs externes sont câblés sur le NVIDIA.
+The card is an **RTX 3070 Mobile**, 80 W TGP, vBIOS `94.04.3D.00.C3`, NVIDIA
+driver `615.71.09`, on a Wayland session where the `amdgpu` iGPU drives the
+display. The MUX is not offered (`hp-wmi/gpu_mux_mode` returns `EINVAL`), so all
+external connectors are wired to the NVIDIA.
 
-## Verrouiller la fréquence : le seul levier qui marche
+## Clock locking: the one lever that works
 
-`nvidia-smi --lock-gpu-clocks` fait exactement ce qu'il dit, et le driver
-choisit la tension qui va avec. Mesuré sous charge :
+`nvidia-smi --lock-gpu-clocks` does exactly what it says, and the driver picks
+the voltage that goes with it. Measured under load:
 
-| État | Fréquence | Util | Puissance |
+| State | Clock | Util | Power |
 |---|---|---:|---:|
-| charge, **sans verrou** | 1 560 MHz | 100 % | **79,8 W** (contre le plafond 80 W) |
-| **verrouillé ≤ 1 000 MHz** | 990 MHz | 100 % | **41,2 W** |
-| après `--reset-gpu-clocks` | 1 545 MHz | 100 % | 79,3 W |
+| load, **no lock** | 1560 MHz | 100 % | **79.8 W** (against the 80 W cap) |
+| **locked to ≤ 1000 MHz** | 990 MHz | 100 % | **41.2 W** |
+| after `--reset-gpu-clocks` | 1545 MHz | 100 % | 79.3 W |
 
-Le genou d'efficacité est autour de **1 000 MHz**. Ce n'est pas monotone : en
-bas on paie du statique, en haut on paie de la tension. Le plafond de 1 800 MHz
-n'est pas le facteur limitant : c'est le vBIOS à 80 W qui décide de la fréquence
-réelle, autour de 1 440–1 560 MHz selon la charge. Donc pour du travail
-silencieux ou thermiquement contraint, verrouiller vers 1 000 MHz est le bon
-point.
+The efficiency knee is around **1000 MHz**. It is not monotone: at the low end
+you pay static power, at the high end you pay voltage. The 1800 MHz cap is not
+the limiting factor; the 80 W vBIOS decides the real clock, around 1440–1560 MHz
+depending on the load. So for quiet or thermally constrained work, locking near
+1000 MHz is the right point.
 
-C'est un **échange**, pas un gain gratuit : environ 30 % de fréquence en moins
-pour environ 40 % de puissance en moins.
+It is a **trade**, not a free win: about 30 % less clock for about 40 % less
+power.
 
-`--lock-memory-clocks` est accepté aussi. En revanche :
+`--lock-memory-clocks` is accepted too. However:
 
-- `nvidia-smi -pl` → *« Changing power management limit is not supported for GPU »*.
-  Une plage 1–100 W est annoncée, mais elle n'est pas appliquée.
-- Les offsets de courbe (`GPUGraphicsClockOffset…`) existent en lecture, mais
-  les écritures sont refusées : pas de Coolbits, session Wayland.
-- La tension et la courbe V/F ne sont pas exposées. C'est un **underclock**,
-  pas un **undervolt**.
+- `nvidia-smi -pl` → *"Changing power management limit is not supported for
+  GPU"*. A 1–100 W range is advertised, but it is not enforced.
+- Curve offsets (`GPUGraphicsClockOffset…`) exist for reading, but writes are
+  refused: no Coolbits, Wayland session.
+- Voltage and the V/F curve are not exposed. This is an **underclock**, not an
+  **undervolt**.
 
-## D3cold avec le driver chargé
+## D3cold with the driver loaded
 
-La carte **peut** dormir en `D3cold` sur le boot normal, avec le driver NVIDIA
-chargé et une session Plasma complète — pas besoin de VFIO ni d'un second
-kernel.
+The card **can** sleep in `D3cold` on the normal boot, with the NVIDIA driver
+loaded and a full Plasma session — no VFIO, no second kernel.
 
 ```
 0000:01:00.0  power_state=D3cold  runtime_status=suspended  control=auto
-0000:01:00.1  runtime_status=suspended                      (fonction audio)
-0000:00:01.1  power_state=D3cold  runtime_status=suspended  (le bridge, le rail)
+0000:01:00.1  runtime_status=suspended                      (audio function)
+0000:00:01.1  power_state=D3cold  runtime_status=suspended  (bridge, the rail)
 ```
 
-Les trois descendent ensemble. Le vrai interrupteur est le bridge :
-`\_SB.PCI0.GPP0` porte `_PR3 → PowerResource (PG00)`, et `PG00._OFF` coupe le
-rail (`SGPC(0)` + bit EC `GFXT`). Ça ne part que quand les deux fonctions du
-dGPU sont suspendues.
+All three go down together. The real switch is the bridge: `\_SB.PCI0.GPP0`
+carries `_PR3 → PowerResource (PG00)`, and `PG00._OFF` cuts the rail (`SGPC(0)`
++ EC bit `GFXT`). It only fires once both dGPU functions are suspended.
 
-| Mesure | Valeur |
+| Measurement | Value |
 |---|---|
-| consommation système en `D3cold` | **17,05 W** |
-| consommation système, dGPU épinglé en `D0` | **24,63 W** |
-| **delta** (charge CPU corrigée) | **≈ 7 W** |
-| estimation de la carte en `D0` (NVML) | 10,0 W — surestimée |
-| delta mesuré sur le boot `vfio-pci` | −6,7 W (cohérent) |
-| premier `nvidia-smi` depuis `D3cold` | 1,75 s |
-| le suivant | 0,018 s |
-| retour en `D3cold` après le dernier client | 14–20 s |
-| `D3cold` après login (2 boots sur 3) | 20 s |
+| whole-system draw in `D3cold` | **17.05 W** |
+| whole-system draw, dGPU pinned in `D0` | **24.63 W** |
+| **delta** (CPU load corrected) | **≈ 7 W** |
+| card's own `D0` estimate (NVML) | 10.0 W — overcounted |
+| delta measured on the `vfio-pci` boot | −6.7 W (agrees) |
+| first `nvidia-smi` from `D3cold` | 1.75 s |
+| the next one | 0.018 s |
+| back to `D3cold` after the last client | 14–20 s |
+| `D3cold` after login (2 of 3 boots) | 20 s |
 
-Le gain est réel mais modeste : environ 1 h d'autonomie au repos. Ce n'est pas
-la révolution.
+The gain is real but modest: about 1 h of idle battery life. Not a revolution.
 
-## Ce qui empêche la carte de dormir
+## What keeps the card awake
 
-Le piège classique : **un descripteur ouvert ne tient pas la carte**. Pendant
-qu'elle était suspendue, `kwin_wayland` et l'éditeur tenaient `/dev/nvidia0`,
-`/dev/nvidiactl` et `/dev/nvidia-modeset`. Ce qui la tient, c'est un **contexte
-actif**, pas un fichier ouvert.
+The classic trap: **an open descriptor does not hold the card**. While it was
+suspended, `kwin_wayland` and the editor held `/dev/nvidia0`, `/dev/nvidiactl`
+and `/dev/nvidia-modeset`. What holds it is an **active context**, not an open
+file.
 
-Les quatre cas réellement observés :
+The four cases actually observed:
 
-1. **Un timer qui appelle `nvidia-smi` toutes les 5 minutes.** Un `nvidia-smi`
-   réveille la carte. Leçon : ne jamais sonder le dGPU depuis un timer s'il est
-   censé dormir. `omenctl`, lui, ne l'appelle que si le driver lié est `nvidia`,
-   pas `vfio-pci`.
-2. **`plasmashell` qui initialise CUDA via QtMultimedia** (le `MediaPlayer`
-   d'un plasmoid). Corrigé avec `QT_FFMPEG_*_HW_DEVICE_TYPES=vaapi`.
-3. **Le greeter qui laisse `power/control=on`.** Corrigé par un rechargement
-   des modules après login, ou par un re-login.
-4. **`kwin_wayland` qui prend un contexte G+C** (11 MiB, P5) et le garde —
-   après qu'un outil tiers (`lact`) a sondé la carte, ou sur un boot sur trois
-   où le compositeur possède les deux GPU. Là, seul un re-login rend la carte.
+1. **A timer calling `nvidia-smi` every 5 minutes.** `nvidia-smi` wakes the
+   card. Lesson: never probe the dGPU from a timer if it is supposed to sleep.
+   omenctl only calls it when the bound driver is `nvidia`, not `vfio-pci`.
+2. **`plasmashell` initialising CUDA through QtMultimedia** (a plasmoid's
+   `MediaPlayer`). Fixed with `QT_FFMPEG_*_HW_DEVICE_TYPES=vaapi`.
+3. **The greeter leaving `power/control=on`.** Fixed by reloading the modules
+   after login, or by a re-login.
+4. **`kwin_wayland` taking a G+C context** (11 MiB, P5) and keeping it — after a
+   third-party tool (`lact`) probed the card, or on one boot in three where the
+   compositor owns both GPUs. Only a re-login gives the card back.
 
-## Les layouts, et la décision
+## Layouts, and the decision
 
-| Layout | Déterministe | Écran externe | Remarque |
+| Layout | Deterministic | External display | Note |
 |---|---|---|---|
-| `igpu` (KWin n'ouvre jamais le dGPU) | **oui**, vérifié 7 h | nécessite `gpu-mode auto` + re-login | rien ne peut tenir la carte |
-| `auto` (les deux GPU à KWin) | **non**, 2 boots sur 3 | marche à chaud | le cas 4 s'applique |
-| boot `vfio-pci` | oui | mort (câblé sur le dGPU) | zéro daemon, −6,7 W |
-| stock | oui | oui | dGPU toujours éveillé, ≈ 7 W de plus |
+| `igpu` (KWin never opens the dGPU) | **yes**, verified 7 h | needs `gpu-mode auto` + re-login | nothing can hold the card |
+| `auto` (both GPUs to KWin) | **no**, 2 of 3 boots | works at any time | case 4 applies |
+| `vfio-pci` boot entry | yes | dead (wired to the dGPU) | zero daemons, −6.7 W |
+| stock | yes | yes | dGPU always awake, ≈ 7 W more |
 
-**Décision actuelle : retour au stock.** Le gain est réel mais modeste, et le
-layout `auto` a raté un boot sur trois. `igpu` serait le choix déterministe,
-mais il coûte l'écran externe, dont ce bureau a besoin. Pour une journée sur
-batterie, une entrée `vfio-pci` donne les mêmes économies sans pièce mobile.
+**Current decision: back to stock.** The gain is real but modest, and the `auto`
+layout missed one boot in three. `igpu` would be the deterministic choice, but it
+costs the external display this desk setup needs. For a battery day, a
+`vfio-pci` entry gives the same savings with no moving parts.
 
-Ce qui reste utile même en stock : la vérification du binding avant d'appeler
-`nvidia-smi`. Ici la carte est toujours éveillée, donc ça ne change rien, mais
-c'est le bon comportement sur une machine où elle peut dormir.
+What is still useful in stock: checking the binding before calling
+`nvidia-smi`. Here the card is always awake, so it changes nothing, but it is
+the right behaviour on a machine where it can sleep.
 
-## Écran externe
+## External display
 
-Un écran externe **activé** garde la carte en `D0` et coûte environ 12 W. Un
-câble branché mais dont la sortie est **désactivée** dans le compositeur ne la
-tient pas : mesuré avec `enabled=disabled`, `dpms=Off`, `status=connected`, la
-carte est restée en `D3cold`. Donc c'est l'activation de la sortie qui réveille
-la carte, pas la présence du câble.
+An **enabled** external display keeps the card in `D0` and costs about 12 W. A
+cable that is connected but whose output is **disabled** in the compositor does
+not hold it: measured with `enabled=disabled`, `dpms=Off`, `status=connected`,
+the card stayed in `D3cold`. So enabling the output wakes the card, not the
+presence of the cable.

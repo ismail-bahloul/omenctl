@@ -5,7 +5,7 @@ Covers the unit conversion (mW vs degrees C) and the verify logic: a matching
 state must produce no problem, a moved field must name it, and boost off must
 accept the base-clock clamp. Run with:
 
-    python3 omenctl/test_profile.py
+    python3 test-profile.py
 """
 import importlib.util
 import os

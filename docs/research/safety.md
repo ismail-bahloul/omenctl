@@ -1,118 +1,110 @@
-# Le contrat de sécurité des ventilos
+# The fan safety contract
 
-Cette page est la plus importante du carnet. Les octets de consigne des
-ventilos ne sont pas un réglage comme un autre : c'est un **latch**. Si
-l'écrivain disparaît sans écrire `255`, l'EC ne reprend pas la main. Les
-ventilos restent figés à la dernière valeur, même si la machine chauffe.
+This is the most important page in the notebook. The fan setpoint bytes are not
+a normal setting: they are a **latch**. If the writer disappears without writing
+`255`, the EC does not take over. The fans stay frozen at the last value, even
+while the machine heats up.
 
-C'est mesuré, pas théorique.
+This is measured, not theoretical.
 
-## La mesure du latch
+## The latch measurement
 
-| Arrêt de l'écrivain | Consigne | Ce que fait l'EC |
+| Writer stop | Setpoint | What the EC does |
 |---|---|---|
-| `nbfc` propre, écrit `255` | `255/255` | reprend la main : les retours bougent seuls, les ventilos montent, `Tctl` redescend |
-| `kill -9`, aucun reset | figée à `35/16` | **tient indéfiniment** : 80 s au repos + 15 s de charge 16 threads jusqu'à 79 °C, rien ne bouge |
-| reprise S3 | lit `255` au réveil | l'EC a repris pendant la suspend |
+| `nbfc` clean stop, writes `255` | `255/255` | takes over: readbacks move on their own, fans spin up, `Tctl` falls |
+| `kill -9`, no reset | frozen at `35/16` | **holds forever**: 80 s idle + 15 s of 16-thread load to 79 °C, nothing moves |
+| S3 resume | reads `255` on wake | the EC took over during suspend |
 
-Deux conclusions :
+Two conclusions:
 
-1. **Seul un `255` explicite relâche le latch.** Pas un timeout, pas une
-   température, pas un `kill -9`.
-2. **`ExecStopPost` seul ne suffit pas.** systemd ne l'exécute que pour les
-   arrêts qu'il a lui-même initiés. Si le processus meurt tout seul (exception,
-   OOM, SIGKILL), il ne tourne pas. C'est pour ça qu'omenctl a deux couches.
+1. **Only an explicit `255` releases the latch.** Not a timeout, not a
+   temperature, not a `kill -9`.
+2. **`ExecStopPost` alone is not enough.** systemd only runs it for stops it
+   initiated itself. If the process dies on its own (exception, OOM, SIGKILL),
+   it does not run. That is why omenctl has two layers.
 
-## Les deux couches
+## The two layers
 
 ```
 ExecStart=/bin/sh /usr/local/bin/omenctl-run.sh
 ExecStopPost=/usr/bin/python3 /usr/local/bin/omenctl reset --raw
 ```
 
-- **Le wrapper** (`omenctl-run.sh`) survit au daemon. Il lance `omenctl run`,
-  attend, puis écrit `255` quoi qu'il arrive. Il charge aussi `ec_sys` avec
-  `write_support=1`, parce que rien d'autre ne le fait au boot.
-- **`ExecStopPost`** couvre les arrêts initiés par systemd : stop propre,
-  watchdog, `systemctl restart`. Le wrapper, lui, meurt avec le cgroup.
+- **The wrapper** (`omenctl-run.sh`) outlives the daemon. It starts
+  `omenctl run`, waits, then writes `255` no matter what happened. It also loads
+  `ec_sys` with `write_support=1`, because nothing else does at boot.
+- **`ExecStopPost`** covers systemd-initiated stops: clean stop, watchdog,
+  `systemctl restart`. The wrapper dies with the cgroup.
 
-Les deux écrivent `255`. C'est volontairement redondant.
+Both write `255`. The redundancy is deliberate.
 
-## Le contrat, ligne par ligne
+## The contract, line by line
 
-| Règle | Pourquoi |
+| Rule | Why |
 |---|---|
-| `255` sur **tous** les chemins de sortie | seul `255` relâche le latch |
-| `WatchdogSec=10`, ping à chaque tick | un daemon bloqué ne doit pas garder les ventilos |
-| 3 lectures EC ratées → les deux ventilos à 100 % | une lecture ratée ne doit pas ressembler à « froid » |
-| 5 écritures EC ratées → sortie, puis `255` | un EC qui ne répond plus ne doit pas laisser le daemon tourner dans le vide |
-| 5 écritures **fail-safe** ratées → sortie aussi | sinon le daemon reste vivant avec un latch figé |
-| vitesse manuelle honorée à toute température | l'utilisateur a demandé cette vitesse |
-| 100 °C → 100 % sur les deux ventilos | dernier recours, même en manuel |
-| `reset --raw` **non** filtré par le modèle | la libération d'urgence doit marcher même si le DMI est illisible |
-| `Restart=no` | un gouverneur qui échoue rend la main à l'EC et y reste |
-| un seul écrivain (`/run/omenctl.lock`) | deux daemons qui écrivent `0x2C` se battent |
-| `Conflicts=nbfc_service.service` | un `nbfc` oublié ne doit pas être un second écrivain |
+| `255` on **every** exit path | only `255` releases the latch |
+| `WatchdogSec=10`, pinged every tick | a stuck daemon must not keep the fans |
+| 3 failed EC reads → both fans at 100 % | a failed read must not look like "cold" |
+| 5 failed EC writes → exit, then `255` | an EC that stops answering must not leave the daemon spinning |
+| 5 failed **fail-safe** writes → exit too | otherwise the daemon stays alive with a frozen latch |
+| manual speed honoured at any temperature | the user asked for that speed |
+| 100 °C → both fans at 100 % | last resort, even in manual mode |
+| `reset --raw` **not** model-gated | emergency release must work even if the DMI is unreadable |
+| `Restart=no` | a failed governor hands back to the EC and stays there |
+| one writer (`/run/omenctl.lock`) | two daemons writing `0x2C` fight each other |
+| `Conflicts=nbfc_service.service` | a forgotten `nbfc` must not be a second writer |
 
-`reset --raw` est le seul chemin qui contourne le filtre de carte. C'est
-délibéré : après une expérience de flash ou un DMI cassé, il faut pouvoir
-écrire les `255` quand même. Toutes les autres commandes de ventilos restent
-filtrées.
+`reset --raw` is the only path that bypasses the board gate. That is deliberate:
+after a flash experiment or a broken DMI, you still have to be able to write the
+`255`s. Every other fan command stays gated.
 
-## La lecture minimale
+## Minimal reads
 
-Chaque octet lu via `ec_sys` est une transaction ACPI-EC, sous le même verrou
-que le kernel. Un dump complet des 256 octets coûte environ **44 ms** ; lire
-seulement les 4 octets de consigne / retour et la température GPU coûte environ
-**1 ms**. D'où la boucle à 1 Hz qui ne lit que ce qu'il faut, avec des
-descripteurs ouverts une fois.
+Every byte read through `ec_sys` is an ACPI-EC transaction, under the same lock
+as the kernel's ACPI. A full 256-byte dump costs about **44 ms**; reading only
+the 4 setpoint/readback bytes and the GPU temperature costs about **1 ms**.
+Hence the 1 Hz loop that reads only what it needs, with descriptors opened once.
 
-Ce n'est pas de l'optimisation gratuite : moins on tient le verrou EC, moins on
-gêne le reste du système.
+This is not gratuitous optimisation: the less we hold the EC lock, the less we
+disturb the rest of the system.
 
-## Pourquoi les commandes ventilos sont filtrées par carte
+## Why fan commands are board-gated
 
-Les offsets `0x2C`, `0x2D`, `0x57`, `0x49` et les valeurs `255` / `0x06` sont
-mesurés sur `88D2`. Sur une autre OMEN, les mêmes octets peuvent vouloir dire
-autre chose. Écrire `255` au mauvais endroit peut être inoffensif… ou figer les
-ventilos.
+The offsets `0x2C`, `0x2D`, `0x57`, `0x49` and the values `255` / `0x06` were
+measured on `88D2`. On another OMEN, the same bytes can mean something else.
+Writing `255` at the wrong offset can be harmless… or freeze the fans.
 
-Donc `omenctl` refuse les commandes de ventilos (`fan`, `curve`, `tui`,
-`status`, `start` / `stop`, `enable` / `disable`, `restart`, `reset`) si le DMI
-ne correspond pas à une carte vérifiée — sauf `reset --raw`, qui doit toujours
-pouvoir relâcher le latch. Les commandes `profile`, `boost`, `watch`, `doctor`
-et `probe` ne touchent pas la carte des ventilos : elles restent disponibles.
+So `omenctl` refuses the fan commands (`fan`, `curve`, `tui`, `status`,
+`start` / `stop`, `enable` / `disable`, `restart`, `reset`) when the DMI is not
+a verified board — except `reset --raw`, which must always be able to release
+the latch. `profile`, `boost`, `watch`, `doctor` and `probe` do not touch the fan
+map, so they remain available.
 
-`sudo omenctl probe` est le rapport à joindre pour une nouvelle carte. Il est
-en lecture seule et n'écrit ni l'EC, ni le SMU, ni une variable EFI.
+`sudo omenctl probe` is the report to attach for a new board. It is read-only
+and writes neither the EC, nor the SMU, nor an EFI variable.
 
-## Si tu portes omenctl sur une autre carte
+## Porting omenctl to another board
 
-Checklist, dans cet ordre :
+Checklist, in this order:
 
-1. **Lis avant d'écrire.** Fais un dump, corrèle les octets avec `hwmon` et
-   `k10temp`. Ne devine pas.
-2. **Trouve la forme de consigne.** `XSS` en % ou `SRP` en krpm ? Les deux ne
-   sont pas toujours actives.
-3. **Trouve la valeur de relâchement.** Sur cette carte c'est `255` ; vérifie
-   la tienne en arrêtant proprement un écrivain connu (`nbfc`) et en regardant
-   si l'EC reprend.
-4. **Teste le `kill -9`.** C'est le test qui compte. Si les ventilos se figent,
-   tu as besoin du wrapper et du watchdog.
-5. **Teste la reprise S3.** Les consignes doivent être réécrites au réveil.
-6. **Un seul écrivain.** Ne lance jamais Ohman, `nbfc` et `omenctl` en même
-   temps sur les ventilos. Ils écrivent les mêmes octets et le résultat n'est
-   pas déterministe.
-7. **Garde le fail-safe.** Une lecture ratée doit mettre les ventilos à 100 %,
-   pas à 0 %.
+1. **Read before writing.** Dump, correlate the bytes with `hwmon` and
+   `k10temp`. Do not guess.
+2. **Find the setpoint form.** `XSS` in percent or `SRP` in krpm? They are not
+   always both active.
+3. **Find the release value.** On this board it is `255`; check yours by
+   stopping a known writer (`nbfc`) cleanly and seeing whether the EC takes over.
+4. **Test `kill -9`.** That is the test that counts. If the fans freeze, you
+   need the wrapper and the watchdog.
+5. **Test the S3 resume.** Setpoints must be rewritten on wake.
+6. **One writer.** Never run Ohman, `nbfc` and `omenctl` at the same time on the
+   fans. They write the same bytes and the result is not deterministic.
+7. **Keep the fail-safe.** A failed read must put the fans at 100 %, not 0 %.
 
-## Ce qu'il ne faut pas faire
+## Do not
 
-- Ne pas contourner le filtre de carte « juste pour tester ». Utilise `probe`,
-  puis mesure.
-- Ne pas supprimer le `255` de sortie parce que « l'EC a l'air de reprendre ».
-  Le `kill -9` montre le contraire.
-- Ne pas lancer deux outils de ventilos simultanément, même brièvement.
-- Ne pas laisser un écrivain sans watchdog. Un latch figé ne se voit pas
-  forcément tout de suite : la machine peut rester à 79 °C sans que les
-  ventilos bougent.
+- Do not bypass the board gate "just to test". Use `probe`, then measure.
+- Do not remove the exit `255` because "the EC seems to take over". The
+  `kill -9` test shows the opposite.
+- Do not run two fan tools at the same time, even briefly.
+- Do not leave a writer without a watchdog. A frozen latch is not always
+  obvious immediately: the machine can sit at 79 °C with the fans not moving.
