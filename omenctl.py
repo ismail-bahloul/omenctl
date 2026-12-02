@@ -20,9 +20,7 @@ Subcommands:
              The result is read back; a mismatch is retried once and exit 1.
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
 
-(`shadow.py`, next to this file, is the read-only P0 parity check.)
-
-Safety contract, from the measurements in ../ec-map.md:
+Safety contract, from the measurements in docs/research/safety.md:
 
     * the setpoint bytes are a latch -- only an explicit 255 releases them to
       the EC, and a killed writer leaves them frozen (measured 2026-10-02);
@@ -32,9 +30,9 @@ Safety contract, from the measurements in ../ec-map.md:
     * a failed EC read fails SAFE: both fans to 100 %;
     * a failed EC write for 5 ticks exits, so the unit's stop path runs.
 
-The curves live in FANS below (ported from nbfc's `my-nbfc` config, parity
-verified by shadow.py). CPU temperature = k10temp; GPU = EC 0x49 + --gpu-offset
-(NVML API reads ~3 C hotter on driver 615; calibrated in the P0 load campaign).
+The curves live in FANS below (ported from nbfc's `my-nbfc` config). CPU
+temperature = k10temp; GPU = EC 0x49 + --gpu-offset (NVML API reads ~3 C hotter
+on driver 615; calibrated in the P0 load campaign).
 
 EC traffic: every byte read through ec_sys is one ACPI-EC transaction (~170 us,
 under the EC lock shared with the kernel's ACPI). The loop therefore reads only
@@ -748,7 +746,7 @@ def pm_read(nbytes=0x44):
 
 
 PM_LIMITS = {"STAPM LIMIT": 0x00, "PPT LIMIT FAST": 0x08, "PPT LIMIT SLOW": 0x10,
-             "PPT LIMIT APU": 0x18, "THM LIMIT CORE": 0x40}    # ../pm-table.md
+             "PPT LIMIT APU": 0x18, "THM LIMIT CORE": 0x40}    # docs/research/power-limits.md
 
 
 def pm_limit_values():
@@ -797,7 +795,7 @@ BAT_REGS = 0x70     # EC: BADC design mAh, BFCC reported-full mAh, BADV mV (u16 
 def battery_capacity(rig):
     """-> (design Wh, full Wh) from the EC, or None. sysfs is no use here: the
     DSDT copies BFCC into both energy_full and energy_full_design, so the real
-    design capacity (BADC) is never exported (../battery-charge-control.md)."""
+    design capacity (BADC) is never exported (docs/research/battery.md)."""
     try:
         raw = rig.ec_read(BAT_REGS, 6)
         badc, bfcc, badv = (int.from_bytes(raw[i:i + 2], "little") for i in (0, 2, 4))
@@ -816,7 +814,7 @@ def current_mode(p):
 def battery_extender(rig):
     """BIOS 'Adaptive Battery Extender' (SHEN, EC 0xC5 bit 7): True = capping the
     charge by lowering the reported full capacity. Read-only -- the EC re-asserts
-    the bit within ~150 ms of any write (../battery-charge-control.md)."""
+    the bit within ~150 ms of any write (docs/research/battery.md)."""
     try:
         return bool(rig.ec_read(0xC5)[0] & 0x80)
     except (OSError, IndexError):
@@ -2159,8 +2157,8 @@ def cmd_tui(args):
 
 # ---------------------------------------------------------------- profiles --
 # Power profiles for the Ryzen 5800H + RTX 3070 (ported from the power-profile
-# bash script; rationale for the numbers is in ../efficiency.md and
-# ../dgpu-control.md). ryzenadj limits are mW; frequencies kHz.
+# bash script; rationale for the numbers is in docs/research/power-limits.md and
+# docs/research/dgpu.md). ryzenadj limits are mW; frequencies kHz.
 
 PROFILES = {
     "perf": {

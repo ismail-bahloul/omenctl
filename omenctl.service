@@ -4,11 +4,11 @@
 #   systemctl start omenctl
 #   systemctl stop omenctl     # stop path resets fans to the EC's own curve
 #
-# The safety contract (see ../ec-map.md): the fan setpoints are a latch, so
-# EVERY stop path -- clean, crash (via the wrapper), watchdog kill -- ends in
-# 255, which hands the fans back to the EC firmware (a steeper, louder curve:
-# ~50 % at 65 C). Restart=no is deliberate: a failed governor falls back to
-# the EC and stays there.
+# The safety contract (see docs/research/safety.md): the fan setpoints are a
+# latch, so EVERY stop path -- clean, crash (via the wrapper), watchdog kill --
+# ends in 255, which hands the fans back to the EC firmware (a steeper, louder
+# curve: ~50 % at 65 C). Restart=no is deliberate: a failed governor falls back
+# to the EC and stays there.
 #
 # Conflicts= keeps a leftover nbfc_service (not installed on this machine
 # anymore) from ever running as a second writer.

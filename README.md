@@ -146,9 +146,14 @@ python3 test_render.py       # headless layout for status and the TUI
 No hardware and no root: the failure paths and the layout are exercised without
 the real machine.
 
+## Research
+
+The measurements behind the code live in [`docs/research/`](docs/research/README.md):
+the EC map and the fan latch, the SMU power limits and the anti-drift watcher,
+the dGPU clock lock and D3cold, the battery registers, and the safety contract.
+Everything was measured on this model; the EC offsets do not transfer to another
+board without measuring it first.
+
 ## License
 
 MIT. See `LICENSE`.
-
-The measurements behind the curve, the EC map and the thermal A/B live in the
-author's research notes; the comments in `omenctl.py` reference them.
