@@ -7,6 +7,9 @@ set -eu
 systemctl disable --now omenctl.service 2>/dev/null || true
 rm -f /usr/local/bin/omenctl \
       /usr/local/bin/omenctl-run.sh \
+      /usr/local/bin/omenctl-tui \
+      /usr/local/share/applications/omenctl.desktop \
+      /usr/local/share/icons/hicolor/scalable/apps/omenctl.svg \
       /etc/systemd/system/omenctl.service
 systemctl daemon-reload
 

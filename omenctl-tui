@@ -1,0 +1,18 @@
+#!/bin/sh
+# Launch the omenctl TUI from a desktop launcher.
+# The launcher opens a terminal (Terminal=true in omenctl.desktop); this script
+# only has to find omenctl and escalate. Passwordless sudo is used when it is
+# configured; otherwise the terminal is there to ask for the password.
+if command -v omenctl >/dev/null 2>&1; then
+  omenctl_bin=$(command -v omenctl)
+elif [ -x /usr/local/bin/omenctl ]; then
+  omenctl_bin=/usr/local/bin/omenctl
+else
+  echo "omenctl not found (install omenctl, then retry)" >&2
+  exit 1
+fi
+
+if sudo -n true 2>/dev/null; then
+  exec sudo -n "$omenctl_bin" tui
+fi
+exec sudo "$omenctl_bin" tui

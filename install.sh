@@ -8,7 +8,11 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 install -Dm755 "$HERE/omenctl.py" /usr/local/bin/omenctl
 install -Dm755 "$HERE/omenctl-run.sh" /usr/local/bin/omenctl-run.sh
+install -Dm755 "$HERE/omenctl-tui" /usr/local/bin/omenctl-tui
 install -Dm644 "$HERE/omenctl.service" /etc/systemd/system/omenctl.service
+install -Dm644 "$HERE/omenctl.desktop" /usr/local/share/applications/omenctl.desktop
+install -Dm644 "$HERE/icons/hicolor/scalable/apps/omenctl.svg" \
+    /usr/local/share/icons/hicolor/scalable/apps/omenctl.svg
 
 systemctl daemon-reload
 

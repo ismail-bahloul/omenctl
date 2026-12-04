@@ -43,10 +43,14 @@ This installs:
 
 - `/usr/local/bin/omenctl`
 - `/usr/local/bin/omenctl-run.sh`
+- `/usr/local/bin/omenctl-tui` (the launcher behind the menu entry)
 - `/etc/systemd/system/omenctl.service`
+- `/usr/local/share/applications/omenctl.desktop` and the `omenctl` icon
 
 and enables/starts the fan daemon. The fans move from the EC's own curve to the
-tuned curve in `omenctl.py`.
+tuned curve in `omenctl.py`. The desktop entry opens `omenctl tui` in a
+terminal and escalates with `sudo` (passwordless if configured, otherwise the
+terminal asks).
 
 On a board that is not fan-verified, the installer leaves the fan daemon
 disabled and the power/probe commands usable; run `sudo omenctl probe` to see
