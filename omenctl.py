@@ -2255,8 +2255,23 @@ def igpu_dpm_path():
 
 def nvidia_ready():
     """Gate on the PCI binding symlink: when nvidia does not own the dGPU
-    (vfio-pci, D3cold) every nvidia-smi call costs ~0.8 s and fails."""
-    return dgpu_driver() == "nvidia"
+    (vfio-pci, D3cold) every nvidia-smi call costs ~0.8 s and fails.
+
+    Also require the card to be awake: with runtime PM, an nvidia-smi call on a
+    suspended dGPU wakes it (~1.7 s) and the periodic re-apply would then keep
+    it out of D3cold. Locked clocks are lost when the card powers down anyway,
+    so there is nothing to apply while it sleeps."""
+    if os.environ.get("OMENCTL_SKIP_NVIDIA"):
+        # Set by the periodic units on an RTD3 machine: even a call on an awake
+        # card can make the compositor take a context on it and pin it in D0.
+        return False
+    if dgpu_driver() != "nvidia":
+        return False
+    try:
+        with open("/sys/bus/pci/devices/%s/power/runtime_status" % dgpu_pci()) as f:
+            return f.read().strip() == "active"
+    except OSError:
+        return True
 
 
 RYZENADJ_TO_PM = {
