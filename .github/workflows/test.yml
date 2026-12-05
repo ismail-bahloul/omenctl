@@ -13,10 +13,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax
-        run: python3 -m py_compile omenctl.py test-failpaths.py test-render.py test-profile.py
+        run: python3 -m py_compile omenctl.py omenctl_winrt.py test-failpaths.py test-render.py test-profile.py test-windows.py
       - name: Failure paths
         run: python3 test-failpaths.py
       - name: Layout, theme and curve
         run: python3 test-render.py
       - name: Profile read-back
         run: python3 test-profile.py
+      - name: Windows profile path (simulated)
+        run: python3 test-windows.py

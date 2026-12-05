@@ -180,7 +180,10 @@ Linux build, through WinRing0, so the curve and the 255 latch are identical.
 - **stop OmenMon** and disable its `OmenMon` scheduled task: it writes the same
   EC registers, and two writers fight over the setpoints;
 - Python 3.9+ (the official embeddable 3.12 runtime works; with it, add the
-  repository directory to `python3xx._pth` so `import omenctl_winrt` resolves).
+  repository directory to `python3xx._pth` so `import omenctl_winrt` resolves);
+- for `profile`: the [RyzenAdj](https://github.com/FlyGoat/RyzenAdj) Windows
+  release (the whole folder: `ryzenadj.exe` needs its DLLs and driver next to
+  it), and `nvidia-smi` (installed with the NVIDIA driver) for the dGPU clocks.
 
 ### Install
 
@@ -196,6 +199,16 @@ Python runtime when needed, extracts WinRing0 from OmenMon, creates the
 Use `-KeepOmenMon` to leave OmenMon's logon task enabled, `-InstallDir` to pick
 another location, and `-Python` to use an existing interpreter.
 
+`-RyzenAdj <folder>` copies the RyzenAdj release to `ryzenadj\` in the install
+directory (a `ryzenadj\` folder next to the installer is picked up on its own)
+and registers the `omenctl-profile` task. That task runs `profile guard` at
+logon, on every AC/battery switch (Kernel-Power 105), after resume
+(Power-Troubleshooter 1) and every 5 minutes, because the firmware puts its own
+limits back. When the limits already match the stored mode, `guard` does
+nothing: no ryzenadj write, and no `nvidia-smi` call to wake the dGPU.
+`-NoProfileGuard` skips the task. To remove it:
+`Unregister-ScheduledTask omenctl-profile`.
+
 The daemon and the logon task run under `pythonw.exe`, so no console window
 appears; their output goes to `%ProgramData%\omenctl\daemon.log`. `omenctl.cmd`
 in the install directory is the command-line entry point (run it from an
@@ -206,7 +219,9 @@ elevated shell).
 ```powershell
 python omenctl.py status --json
 python omenctl.py doctor        # read-only self-check
-python omenctl.py boost on|off|status   # PERFBOOSTMODE, no driver
+python omenctl.py profile auto|quiet|eco|perf   # ryzenadj + power scheme + nvidia-smi
+python omenctl.py profile perf -n                # dry run: print what would run
+python omenctl.py boost on|off   # = profile quiet|auto, as on Linux
 python omenctl.py start          # daemon owns 0x2C/0x2D, writes 255 on stop
 python omenctl.py fan all 40     # manual percent (while the daemon runs)
 python omenctl.py fan all auto
@@ -216,10 +231,26 @@ python omenctl.py stop
 
 State and logs live in `%ProgramData%\omenctl`; the daemon log is `daemon.log`.
 
-`doctor` (read-only self-check) and `boost on|off|status` (Windows
-`PERFBOOSTMODE`, no driver) work on Windows. Not ported yet: `tui`, `watch`,
-`profile`, and the `curve` editor -- edit `%ProgramData%\omenctl\fans.json`
-instead; the daemon reloads it when it changes. `status -w` works in Windows
+`profile` uses the same modes and the same numbers as on Linux, mapped to
+what Windows has:
+
+| Linux | Windows |
+|---|---|
+| `ryzenadj` limits, read back from `ryzen_smu` | `ryzenadj.exe`, read back with `ryzenadj --info` |
+| `cpufreq/boost` | power scheme `PERFBOOSTMODE` (Aggressive / Disabled) |
+| `scaling_max_freq` (eco: 2.4 GHz) | `PROCFREQMAX` in MHz (`0` = no cap) |
+| `energy_performance_preference` | `PERFEPP` (performance 0, balance_power 75, power 100) |
+| `nvidia-smi -lgc/-lmc` | same commands |
+| governor, iGPU DPM, Wi-Fi power save | no counterpart: left alone |
+
+The power-scheme values are written for both AC and DC in the active scheme.
+As on Linux, every apply is read back and retried once; a mismatch is
+reported, not hidden. `doctor` checks `ryzenadj --info`, `nvidia-smi`, the
+three scheme settings and the guard task.
+
+Not ported yet: `tui`, `watch` (the guard task stands in for it), and the
+`curve` editor -- edit `%ProgramData%\omenctl\fans.json` instead; the daemon
+reloads it when it changes. `status -w` works in Windows
 Terminal (ANSI/VT is enabled by the backend).
 
 ### Caveats
@@ -235,8 +266,12 @@ Terminal (ANSI/VT is enabled by the backend).
 - EC transactions are serialised on OmenMon's `Global\Access_EC` mutex. The
   Windows ACPI driver can still consume a response; reads then fall back to the
   data port, the same strategy OmenMon uses.
-- `status` reads RPMs and temperatures from the EC; power limits and the GPU
-  performance states are Linux/SMU features and show as unknown on Windows.
+- `status` reads RPMs and temperatures from the EC, and the SMU limits from
+  `ryzenadj --info` (cached 5 s). The package power, governor and GPU
+  performance states are Linux features and show as unknown on Windows.
+- `ryzenadj.exe` loads its own WinRing0 copy. It exposes the same device
+  (`\\.\WinRing0_1_2_0`) as the fan daemon's, so whichever loads first is
+  shared.
 
 ## License
 

@@ -41,6 +41,7 @@ the 4 setpoint/readback bytes + the GPU temp (~1 ms/tick) instead of the whole
 once.
 """
 import argparse
+import contextlib
 try:
     import fcntl
 except ImportError:          # Windows: the named-mutex lock in omenctl_winrt is used
@@ -52,6 +53,7 @@ import os
 import re
 import shutil
 import signal
+import shutil
 import socket
 import struct
 import subprocess
@@ -70,6 +72,8 @@ import time
 IS_WIN = os.name == "nt"
 if IS_WIN:
     import omenctl_winrt as winrt
+# children of a console-less pythonw must not flash a console window
+NO_WINDOW = {"creationflags": 0x08000000} if IS_WIN else {}   # CREATE_NO_WINDOW
 
 ECIO = "/sys/kernel/debug/ec/ec0/io"
 HWMON = "/sys/class/hwmon"
@@ -792,7 +796,10 @@ PM_LIMITS = {"STAPM LIMIT": 0x00, "PPT LIMIT FAST": 0x08, "PPT LIMIT SLOW": 0x10
 
 def pm_limit_values():
     """The SMU power/thermal limits in effect, {name: float} ({} without
-    ryzen_smu). Same table ryzenadj --info prints, without the fork."""
+    ryzen_smu). Same table ryzenadj --info prints, without the fork.
+    Windows has no ryzen_smu: there it IS ryzenadj --info (cached a few s)."""
+    if IS_WIN:
+        return win_pm_limit_values()
     raw = pm_read()
     if raw is None:
         return {}
@@ -2263,6 +2270,9 @@ LEGACY_ECO = "/var/lib/omenctl/eco"
 
 
 def plog(msg):
+    if IS_WIN:                      # no syslog: stderr (daemon.log under pythonw)
+        print(msg, file=sys.stderr, flush=True)
+        return
     syslog.syslog(msg)
 
 
@@ -2290,7 +2300,8 @@ class Ops:
             return 0
         try:
             return subprocess.run(argv, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, timeout=30).returncode
+                                  stderr=subprocess.DEVNULL, timeout=30,
+                                  **NO_WINDOW).returncode
         except (OSError, subprocess.SubprocessError):
             return 1
 
@@ -2311,7 +2322,10 @@ def nvidia_ready():
     Also require the card to be awake: with runtime PM, an nvidia-smi call on a
     suspended dGPU wakes it (~1.7 s) and the periodic re-apply would then keep
     it out of D3cold. Locked clocks are lost when the card powers down anyway,
-    so there is nothing to apply while it sleeps."""
+    so there is nothing to apply while it sleeps.
+    Windows: no binding to read; nvidia-smi being installed is the gate."""
+    if IS_WIN:
+        return shutil.which("nvidia-smi") is not None
     if os.environ.get("OMENCTL_SKIP_NVIDIA"):
         # Set by the periodic units on an RTD3 machine: even a call on an awake
         # card can make the compositor take a context on it and pin it in D0.
@@ -2347,6 +2361,18 @@ def expected_limits(p):
     return want
 
 
+def limit_problems(p, got):
+    """The PM-table fields that are not where profile `p` puts them."""
+    if not got:
+        return ["PM table unreadable"]
+    problems = []
+    for key, value in expected_limits(p).items():
+        if key not in got or abs(got[key] - value) > 1.5:
+            unit = "C" if key == "THM LIMIT CORE" else "W"
+            problems.append("%s %s != %g %s" % (key, got.get(key, "?"), value, unit))
+    return problems
+
+
 def verify_profile(name, boost, iface):
     """Read back what apply_profile just wrote: [] means it took.
 
@@ -2354,17 +2380,7 @@ def verify_profile(name, boost, iface):
     The tolerance covers the SMU's float rounding (~1 W).
     """
     p = PROFILES[name]
-    problems = []
-
-    got = pm_limit_values()
-    if got:
-        for key, value in expected_limits(p).items():
-            if key not in got or abs(got[key] - value) > 1.5:
-                unit = "C" if key == "THM LIMIT CORE" else "W"
-                problems.append("%s %s != %g %s" % (
-                    key, got.get(key, "?"), value, unit))
-    else:
-        problems.append("PM table unreadable")
+    problems = limit_problems(p, pm_limit_values())
 
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
     gov = sysfs(cpu0 + "scaling_governor")
@@ -2401,6 +2417,8 @@ def verify_profile(name, boost, iface):
 
 def apply_profile(name, ops, boost=True):
     """Apply a profile, then prove it took; retry once on a mismatch."""
+    if IS_WIN:
+        return apply_profile_win(name, ops, boost)
     p = PROFILES[name]
     plog("%s profile" % name.upper())
     iface = wifi_iface()
@@ -2455,6 +2473,188 @@ def apply_profile(name, ops, boost=True):
     return not problems
 
 
+# ------------------------------------------------------ profiles on Windows --
+# No sysfs there. The SMU limits go through ryzenadj.exe (it brings its own
+# WinRing0 and reads the PM table itself: `--info` is the read-back), boost /
+# max frequency / EPP through the active power scheme (powercfg), the dGPU
+# clocks through nvidia-smi as on Linux. The governor, the iGPU DPM level and
+# Wi-Fi power save have no counterpart and are left alone.
+
+WIN_BOOST_ON, WIN_BOOST_OFF = 2, 0          # PERFBOOSTMODE: Aggressive / Disabled
+# amd-pstate EPP 0/128/191/255 on Windows' 0-100 % PERFEPP scale
+WIN_EPP = {"performance": 0, "balance_performance": 50,
+           "balance_power": 75, "power": 100}
+WIN_FMAX_UNCAPPED = 4465000                 # at the max clock: PROCFREQMAX 0 (none)
+RYZENADJ_INFO_TTL = 5.0                     # status -w ticks every second
+_ryzenadj_info = [0.0, {}]                  # (when, limits) cache
+
+
+def ryzenadj_exe():
+    """ryzenadj.exe: $OMENCTL_RYZENADJ, the install's ryzenadj\\ folder, PATH."""
+    env = os.environ.get("OMENCTL_RYZENADJ")
+    if env:
+        return env if os.path.isfile(env) else None
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "ryzenadj", "ryzenadj.exe"),
+                 os.path.join(here, "ryzenadj.exe")):
+        if os.path.isfile(path):
+            return path
+    return shutil.which("ryzenadj")
+
+
+def parse_ryzenadj_info(text):
+    """`ryzenadj --info` table -> {name: float}; nan rows are dropped (a nan
+    would compare as 'not off by more than 1.5' and pass a read-back)."""
+    out = {}
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2 or not cells[0]:
+            continue
+        try:
+            value = float(cells[1])
+        except ValueError:
+            continue
+        if value == value:
+            out[cells[0]] = value
+    return out
+
+
+def win_pm_limit_values(fresh=False):
+    """The PM_LIMITS fields from `ryzenadj --info`, {} if it cannot run."""
+    now = time.monotonic()
+    if not fresh and now - _ryzenadj_info[0] < RYZENADJ_INFO_TTL:
+        return dict(_ryzenadj_info[1])
+    exe = ryzenadj_exe()
+    got = {}
+    if exe:
+        try:
+            out = subprocess.run([exe, "--info"], capture_output=True, text=True,
+                                 timeout=20, **NO_WINDOW).stdout
+            got = {k: v for k, v in parse_ryzenadj_info(out).items() if k in PM_LIMITS}
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _ryzenadj_info[:] = [now, got]
+    return dict(got)
+
+
+def parse_powercfg_query(text):
+    """(AC, DC) indexes from `powercfg /qh ... <setting>`: the last two hex
+    values (the ranges come first). Matching on numbers, not on labels, keeps
+    it working on a French or any other Windows."""
+    values = re.findall(r"0x([0-9a-fA-F]{8})", text)
+    if len(values) < 2:
+        return None
+    return int(values[-2], 16), int(values[-1], 16)
+
+
+def pcfg_get(alias):
+    """(AC, DC) of a processor power setting in the active scheme, or None."""
+    try:
+        out = subprocess.run(["powercfg", "/qh", "SCHEME_CURRENT", "SUB_PROCESSOR", alias],
+                             capture_output=True, text=True, timeout=15,
+                             **NO_WINDOW).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_powercfg_query(out)
+
+
+def win_power_settings(p, boost):
+    """The power-scheme side of a profile: [(powercfg alias, index)]."""
+    return [("PERFBOOSTMODE", WIN_BOOST_ON if boost else WIN_BOOST_OFF),
+            ("PROCFREQMAX", 0 if p["fmax"] >= WIN_FMAX_UNCAPPED else p["fmax"] // 1000),
+            ("PERFEPP", WIN_EPP[p["epp"]])]
+
+
+def verify_profile_win(name, boost):
+    """Windows read-back: the SMU limits and the scheme values. [] = it took."""
+    p = PROFILES[name]
+    problems = limit_problems(p, win_pm_limit_values(fresh=True))
+    for alias, value in win_power_settings(p, boost):
+        cur = pcfg_get(alias)
+        if cur is None:
+            problems.append("%s unreadable" % alias)
+        elif cur != (value, value):
+            problems.append("%s %d/%d != %d" % (alias, cur[0], cur[1], value))
+    return problems
+
+
+def win_profile_checks():
+    """doctor lines for the profile side on Windows (all read-only)."""
+    out = []
+    exe = ryzenadj_exe()
+    if not exe:
+        out.append(("FAIL", "ryzenadj", "ryzenadj.exe not found (install_win.ps1 -RyzenAdj)"))
+    else:
+        lim = win_pm_limit_values(fresh=True)
+        if lim:
+            out.append(("OK", "ryzenadj", "STAPM %g W / fast %g W / Tctl %g C" % (
+                lim.get("STAPM LIMIT", 0), lim.get("PPT LIMIT FAST", 0),
+                lim.get("THM LIMIT CORE", 0))))
+        else:
+            out.append(("FAIL", "ryzenadj", "%s --info gave no limits" % exe))
+    smi = shutil.which("nvidia-smi")
+    out.append(("OK" if smi else "WARN", "nvidia-smi", smi or "missing (dGPU clocks not set)"))
+    for alias in ("PERFBOOSTMODE", "PROCFREQMAX", "PERFEPP"):
+        cur = pcfg_get(alias)
+        out.append(("OK", alias, "AC %d / DC %d" % cur) if cur else
+                   ("WARN", alias, "not exposed by this power scheme"))
+    try:
+        task = subprocess.run(["schtasks", "/Query", "/TN", "omenctl-profile"],
+                              capture_output=True, timeout=15, **NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        task = False
+    out.append(("OK" if task else "WARN", "guard",
+                "task omenctl-profile (mode %s)" % read_mode() if task else
+                "no omenctl-profile task: the limits are not re-applied"))
+    return out
+
+
+def limits_on_target():
+    """True when the SMU limits already match the stored mode (guard's no-op)."""
+    got = win_pm_limit_values(fresh=True)
+    return bool(got) and not limit_problems(PROFILES[mode_profile(read_mode())], got)
+
+
+def apply_profile_win(name, ops, boost=True):
+    """apply_profile for Windows: same retry-once and read-back contract."""
+    p = PROFILES[name]
+    plog("%s profile" % name.upper())
+    exe = ryzenadj_exe()
+    problems = []
+    for attempt in (1, 2):
+        for alias, value in win_power_settings(p, boost):
+            for flag in ("/setacvalueindex", "/setdcvalueindex"):
+                if ops.run(["powercfg", flag, "SCHEME_CURRENT", "SUB_PROCESSOR",
+                            alias, str(value)]) != 0 and not ops.dry:
+                    plog("WARN: powercfg %s %s=%d failed" % (flag, alias, value))
+        ops.run(["powercfg", "/setactive", "SCHEME_CURRENT"])   # makes them live
+        if not exe:
+            plog("WARN: ryzenadj.exe not found (install_win.ps1 -RyzenAdj, "
+                 "or OMENCTL_RYZENADJ); SMU limits not set")
+        elif ops.run([exe] + p["ryzenadj"]) != 0:
+            plog("WARN: ryzenadj %s failed" % name)
+        if nvidia_ready():
+            for args in p["nvidia"]:
+                if ops.run(["nvidia-smi"] + args) != 0 and not ops.dry:
+                    plog("WARN: nvidia-smi %s failed" % " ".join(args))
+        if ops.dry:
+            break
+        problems = verify_profile_win(name, boost)
+        if not problems:
+            break
+        if attempt == 1:
+            plog("WARN: %s not fully applied (%s); retrying once"
+                 % (name, "; ".join(problems)))
+
+    print(">>> %s: %s" % (name.upper(), p["label"]))
+    if problems:
+        plog("WARN: %s verify failed: %s" % (name, "; ".join(problems)))
+        print("!!! %s: not fully applied (%s)" % (name.upper(), "; ".join(problems)))
+    else:
+        plog("OK %s: %s" % (name.upper(), p["label"]))
+    return not problems
+
+
 def write_mode(mode):
     os.makedirs(os.path.dirname(MODE_FILE), exist_ok=True)
     with open(MODE_FILE, "w") as f:
@@ -2479,8 +2679,16 @@ def read_mode():
 
 
 def source_profile():
+    if IS_WIN:
+        return "ac" if winrt.on_ac() else "battery"
     ac = power_supply("Mains") or "/sys/class/power_supply/ACAD"
     return "ac" if sysfs(ac + "/online", "0") == "1" else "battery"
+
+
+def mode_profile(mode):
+    """The PROFILES entry a mode resolves to right now."""
+    return ("perf" if mode == "perf" else
+            "battery" if mode == "eco" else source_profile())
 
 
 def apply_mode(mode, ops):
@@ -2512,8 +2720,6 @@ def log_boot_limits():
 def cmd_boost(args):
     """CPU boost is part of the mode: off = quiet, on = auto. It only matters in
     those two (perf needs it on, eco's 2.4 GHz cap is below the base clock)."""
-    if IS_WIN:
-        return winrt.cmd_boost(args.state)
     mode = read_mode()
     want_boost = None
     if args.state in ("on", "off"):
@@ -2528,8 +2734,12 @@ def cmd_boost(args):
                   % mode)
             return 1
         mode = read_mode()
-    fmax = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-    actual = sysfs(BOOST) == "1"
+    if IS_WIN:
+        cur = pcfg_get("PERFBOOSTMODE")
+        fmax, actual = None, bool(cur and cur[0])
+    else:
+        fmax = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+        actual = sysfs(BOOST) == "1"
     print("boost %s (mode: %s) · max %s GHz"
           % ("on" if actual else "off", mode,
              "%.2f" % (fmax / 1e6) if fmax else "?"))
@@ -2554,13 +2764,27 @@ def profile_mode(value):
         "unknown mode %r (choose from auto, quiet, eco, perf)" % value)
 
 
+@contextlib.contextmanager
+def profile_lock():
+    """Serialises profile applies: flock on Linux, a named mutex on Windows."""
+    if IS_WIN:
+        handle = winrt.wait_mutex("Local\\omenctl-profile", 120000)
+        try:
+            yield
+        finally:
+            winrt.release_mutex(handle)
+    else:
+        with open(APPLY_LOCK, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
 def apply_stored_mode(ops, quiet_if_recent=0.0):
     """Re-apply the stored mode (what `guard` and the watcher do), serialised
     against any other apply, and skipped when another one finished less than
     `quiet_if_recent` seconds ago (udev and the watcher fire together on a
     plug event: the second one has nothing left to fix)."""
-    with open(APPLY_LOCK, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock():
         try:
             age = time.time() - os.stat(LAST_APPLY).st_mtime
         except OSError:
@@ -2578,8 +2802,7 @@ def set_mode(mode, ops):
     """Store `mode` and apply it, serialised against any other apply."""
     write_mode(mode)
     log_boot_limits()
-    with open(APPLY_LOCK, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock():
         ok = apply_mode(mode, ops)
         if ok is not False:
             open(LAST_APPLY, "w").close()
@@ -2597,6 +2820,8 @@ def cmd_profile(args):
     ops = Ops(args.dry_run)
     mode = args.mode
     if mode == "guard":
+        if IS_WIN and not ops.dry and limits_on_target():
+            return 0               # no ryzenadj write, no nvidia-smi (wakes the dGPU)
         ok = apply_stored_mode(ops, quiet_if_recent=2.0)
         return 0 if ok is not False else 1
     if not ops.dry:
@@ -2652,10 +2877,7 @@ def drain(fd):
 
 def target_pm_limits():
     """The PM-table tuple the stored mode should produce (for the watcher)."""
-    mode = read_mode()
-    name = ("perf" if mode == "perf" else
-            "battery" if mode == "eco" else source_profile())
-    want = expected_limits(PROFILES[name])
+    want = expected_limits(PROFILES[mode_profile(read_mode())])
     keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
     if not all(k in want for k in keys):
         return None
@@ -3030,7 +3252,7 @@ def cmd_doctor(_args):
     """
     if IS_WIN:
         ok, product, board = model_supported()
-        return winrt.doctor(ok, product, board)
+        return winrt.doctor(ok, product, board, win_profile_checks())
     import shutil
     fails = warns = 0
 
@@ -3328,7 +3550,7 @@ def main():
 
     args = ap.parse_args()
     if IS_WIN:
-        if args.cmd in ("tui", "watch", "profile", "probe"):
+        if args.cmd in ("tui", "watch", "probe"):
             sys.exit("omenctl %s: not implemented on Windows yet" % args.cmd)
         if args.cmd == "curve":
             sys.exit("omenctl curve: the editor needs curses; edit %s "
