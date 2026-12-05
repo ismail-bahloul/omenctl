@@ -456,7 +456,31 @@ def power_state(ra, rig, pkg_w, cap, extender, mode):
             "profile": None}
 
 
+def on_ac():
+    """True on mains power (GetSystemPowerStatus); unknown counts as AC."""
+    st = _PowerStatus()
+    if not _k32.GetSystemPowerStatus(ctypes.byref(st)):
+        return True
+    return st.ACLineStatus != 0
+
+
 # ------------------------------------------------------------------- lock --
+def wait_mutex(name, ms):
+    """Block until the named mutex is ours (profile applies); raise on timeout."""
+    h = _k32.CreateMutexW(None, False, name)
+    if not h:
+        raise OSError("CreateMutex %s failed (%d)" % (name, ctypes.get_last_error()))
+    if _k32.WaitForSingleObject(h, ms) not in (WAIT_OBJECT_0, WAIT_ABANDONED):
+        _k32.CloseHandle(h)
+        raise OSError("timed out waiting for %s" % name)
+    return h
+
+
+def release_mutex(h):
+    _k32.ReleaseMutex(h)
+    _k32.CloseHandle(h)
+
+
 MUTEX_NAME = "Local\\omenctl-fan-lock"
 
 
@@ -667,8 +691,9 @@ def cmd_boost(state):
 
 
 # ---------------------------------------------------------------- doctor --
-def doctor(ok, product, board):
-    """Read-only self-check for Windows (never writes the EC)."""
+def doctor(ok, product, board, extra=()):
+    """Read-only self-check for Windows (never writes the EC). `extra`: more
+    (level, name, text) lines from omenctl.py (the profile side)."""
     fails = warns = 0
 
     def line(level, name, text=""):
@@ -705,6 +730,8 @@ def doctor(ok, product, board):
         line("WARN", "power", "GetSystemPowerStatus failed")
     line("OK" if lock_held() else "WARN", "daemon",
          "running" if lock_held() else "stopped")
+    for level, name, text in extra:
+        line(level, name, text)
     print()
     print("doctor: %d failure(s), %d warning(s)" % (fails, warns))
     return 1 if fails else 0

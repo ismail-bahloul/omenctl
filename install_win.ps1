@@ -3,7 +3,9 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\omenctl"),
     [string]$Python,
     [switch]$KeepOmenMon,
-    [switch]$NoStart
+    [switch]$NoStart,
+    [string]$RyzenAdj,          # folder of the RyzenAdj Windows release (ryzenadj.exe + its DLLs/driver)
+    [switch]$NoProfileGuard
 )
 $ErrorActionPreference = "Stop"
 
@@ -65,6 +67,20 @@ if ($pth) {
     if ($lines -notcontains "..") { Add-Content $pth.FullName ".." }
 }
 
+# RyzenAdj: the whole release folder (ryzenadj.exe needs its DLLs and driver next to it).
+if (-not $RyzenAdj -and (Test-Path (Join-Path $Source "ryzenadj\ryzenadj.exe"))) {
+    $RyzenAdj = Join-Path $Source "ryzenadj"
+}
+$raDir = Join-Path $InstallDir "ryzenadj"
+if ($RyzenAdj) {
+    if (-not (Test-Path (Join-Path $RyzenAdj "ryzenadj.exe"))) { throw "no ryzenadj.exe in $RyzenAdj" }
+    New-Item -ItemType Directory -Force -Path $raDir | Out-Null
+    Copy-Item (Join-Path $RyzenAdj "*") $raDir -Recurse -Force
+    Write-Output "ryzenadj:  $raDir"
+} elseif (-not (Test-Path (Join-Path $raDir "ryzenadj.exe"))) {
+    Write-Warning "no RyzenAdj: fans work, but 'omenctl profile' cannot set the SMU limits (rerun with -RyzenAdj <folder>)"
+}
+
 $drvOut = Join-Path $env:ProgramData "omenctl\WinRing0.sys"
 if (-not (Test-Path $drvOut)) {
     & (Join-Path $InstallDir "extract_driver.ps1")
@@ -76,6 +92,37 @@ if (-not (Test-Path $drvOut)) {
 & $Python (Join-Path $InstallDir "omenctl.py") enable
 if ($NoStart) {
     & $Python (Join-Path $InstallDir "omenctl.py") stop
+}
+
+# Profile guard: re-apply the stored mode at logon, on AC/battery switches, after
+# resume and every 5 min (the firmware puts its own limits back). It is a no-op
+# when the limits are already on target, so it does not wake the dGPU for nothing.
+if (-not $NoProfileGuard -and (Test-Path (Join-Path $raDir "ryzenadj.exe"))) {
+    $pyw = Join-Path (Split-Path $Python) "pythonw.exe"
+    if (-not (Test-Path $pyw)) { $pyw = $Python }
+    $action = New-ScheduledTaskAction -Execute $pyw `
+        -Argument ('"{0}" profile guard' -f (Join-Path $InstallDir "omenctl.py"))
+    $evClass = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger
+    function New-EventTrigger([string]$query) {
+        $t = New-CimInstance -CimClass $evClass -ClientOnly
+        $t.Enabled = $true
+        $t.Delay = "PT5S"
+        $t.Subscription = '<QueryList><Query Id="0" Path="System"><Select Path="System">' + $query + '</Select></Query></QueryList>'
+        $t
+    }
+    $triggers = @(
+        (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"),
+        (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)),
+        (New-EventTrigger "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=105]]"),
+        (New-EventTrigger "*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]")
+    )
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
+        -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    Register-ScheduledTask -TaskName "omenctl-profile" -Action $action -Trigger $triggers `
+        -Principal $principal -Settings $settings -Force | Out-Null
+    Write-Output "task:      omenctl-profile (logon, AC/battery, resume, every 5 min)"
 }
 
 Write-Output ""
