@@ -81,9 +81,18 @@ if ($RyzenAdj) {
     Write-Warning "no RyzenAdj: fans work, but 'omenctl profile' cannot set the SMU limits (rerun with -RyzenAdj <folder>)"
 }
 
+# WinRing0: the RyzenAdj release ships the same driver, so the port does not
+# need OmenMon; extracting it from OmenMon.exe is the last resort.
 $drvOut = Join-Path $env:ProgramData "omenctl\WinRing0.sys"
+$raDrv = Join-Path $raDir "WinRing0x64.sys"
 if (-not (Test-Path $drvOut)) {
-    & (Join-Path $InstallDir "extract_driver.ps1")
+    if (Test-Path $raDrv) {
+        New-Item -ItemType Directory -Force -Path (Split-Path $drvOut) | Out-Null
+        Copy-Item $raDrv $drvOut -Force
+        Write-Output "driver:    $drvOut (from RyzenAdj)"
+    } else {
+        & (Join-Path $InstallDir "extract_driver.ps1")
+    }
 }
 
 # A daemon from an older copy may still hold the lock: stop it first.

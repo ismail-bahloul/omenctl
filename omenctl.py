@@ -83,6 +83,7 @@ CPU_TEMP, GPU_TEMP = 0x57, 0x49
 SET_CPU, SET_GPU = 0x2C, 0x2D          # setpoints; readbacks sit at +2
 RESET_VALUE = 255          # releases the latch back to the EC
 CRITICAL_TEMP = 100.0      # both fans to 100 % at or above this (last-resort fail-safe)
+PLAUSIBLE_TEMP = (1.0, 120.0)   # outside this an EC read came back garbled
 FAN_OVERRIDE = "/run/omenctl/fans"   # manual speeds, "cpu=40" / "gpu=auto" lines
 OVERRIDE_MIN = 0           # % -- manual speeds span the EC's full 0-100 range
 FAN_KEYS = {"cpu": SET_CPU, "gpu": SET_GPU}
@@ -304,6 +305,15 @@ if IS_WIN:
 
 def fan_temp(fan, cpu, gpu):
     return cpu if fan["write_reg"] == SET_CPU else gpu
+
+
+def plausible_temps(cpu, gpu):
+    """False when the EC handed back a garbled temperature. On Windows the ACPI
+    driver polls the same chip every 3 s without taking the EC mutex, so one
+    transaction can be corrupt (0 C, 144 C). Such a value must never reach the
+    curve: above CRITICAL_TEMP it would pin both fans at 100 %."""
+    low, high = PLAUSIBLE_TEMP
+    return low <= cpu <= high and low <= gpu <= high
 
 
 # --------------------------------------------------------------- fan curve --
@@ -3062,6 +3072,14 @@ def cmd_run(args):
     while not stop:
         try:
             cpu, gpu, regs = rig.temps()
+            if not plausible_temps(cpu, gpu):
+                # One re-read absorbs a blip; a second bad value counts as a
+                # failed read (hold the fans, then fail safe) rather than
+                # feeding 144 C to the curve and pinning both fans at 100 %.
+                cpu, gpu, regs = rig.temps()
+            if not plausible_temps(cpu, gpu):
+                raise OSError("implausible EC temperature (cpu %g C, gpu %g C)"
+                              % (cpu, gpu))
             read_fails = failsafe_fails = 0
         except OSError as e:
             read_fails += 1

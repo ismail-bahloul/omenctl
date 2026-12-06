@@ -235,6 +235,16 @@ def ryzenadj_test():
     print("PASS  ryzenadj success comes from its stdout, not its exit code")
 
 
+def sanity_test():
+    """A garbled EC read must not reach the fan curve."""
+    assert oc.plausible_temps(58.0, 45.0)
+    assert oc.plausible_temps(1.0, 120.0), "the range bounds are inclusive"
+    assert not oc.plausible_temps(0.0, 45.0), "seen on this board"
+    assert not oc.plausible_temps(58.0, 144.0), "ditto"
+    assert not oc.plausible_temps(255.0, 45.0)
+    print("PASS  implausible EC temperatures are rejected before the curve")
+
+
 def mode_test():
     with windows({}, {}, ac=False, mode="auto"):
         assert oc.source_profile() == "battery"
@@ -282,6 +292,7 @@ def main():
     mapping_test()
     verify_test()
     ryzenadj_test()
+    sanity_test()
     apply_test()
     mode_test()
     guard_test()

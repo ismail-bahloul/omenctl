@@ -29,6 +29,7 @@ CPU_TEMP, GPU_TEMP = 0x57, 0x49
 SET_CPU, SET_GPU = 0x2C, 0x2D
 RESET_VALUE = 255
 RPM_CPU, RPM_GPU = 0xB0, 0xB2
+RPM_MAX = 8000                 # a corrupted tacho must not be shown as a speed
 
 EC_SC, EC_DATA = 0x66, 0x62
 IN_FULL, OUT_FULL = 0x02, 0x01
@@ -172,6 +173,8 @@ def _driver_source():
     candidates += [
         os.path.join(data_dir(), "WinRing0.sys"),
         os.path.join(here, "WinRing0x64.sys"),
+        # the RyzenAdj release ships the same driver: no need for OmenMon
+        os.path.join(here, "ryzenadj", "WinRing0x64.sys"),
         os.path.join(here, "OmenMon.sys"),
         os.path.join(os.path.expanduser("~"), "Documents", "OmenMon", "OmenMon.sys"),
         os.path.join(os.path.expanduser("~"), "Documents", "OmenMon", "WinRing0x64.sys"),
@@ -414,12 +417,17 @@ class WinRig:
 
 
 def rpms(rig):
-    """[CPU, GPU] fan RPM from the EC (0xB0/0xB2, little-endian)."""
+    """[CPU, GPU] fan RPM from the EC (0xB0/0xB2, little-endian). An impossible
+    value is dropped rather than displayed: the ACPI driver's interference once
+    turned a tacho read into 23939 rpm."""
+    out = []
     try:
-        return [int.from_bytes(rig.ec_read(RPM_CPU, 2), "little"),
-                int.from_bytes(rig.ec_read(RPM_GPU, 2), "little")]
+        for reg in (RPM_CPU, RPM_GPU):
+            value = int.from_bytes(rig.ec_read(reg, 2), "little")
+            out.append(value if 0 <= value <= RPM_MAX else None)
     except (OSError, IndexError):
         return [None, None]
+    return out
 
 
 # ------------------------------------------------------------------ model --
