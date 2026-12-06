@@ -79,6 +79,16 @@ class RecordingOps(oc.Ops):
         self.calls.append(list(argv))
         return 0
 
+    def run_text(self, argv):
+        """ryzenadj as the 88D2 behaves: success on stdout, 2816 as the code."""
+        self.calls.append(list(argv))
+        if os.path.basename(argv[0]).lower() == "ryzenadj.exe":
+            return 2816, "".join(
+                "Successfully set %s to %s\n"
+                % (a[2:].replace("-", "_").split("=", 1)[0], a.split("=", 1)[1])
+                for a in argv[1:] if a.startswith("--") and "=" in a)
+        return 0, ""
+
 
 @contextlib.contextmanager
 def windows(scheme, limits, ac=True, mode="auto"):
@@ -153,6 +163,14 @@ def verify_test():
         limits["STAPM LIMIT"] = 28.4                     # SMU float rounding: fine
         assert oc.verify_profile_win("ac", True) == []
 
+        # the 88D2 reports 0.9x of what the SMU was asked: that is "took"
+        limits.update({k: (v if k == "THM LIMIT CORE" else round(v * 0.9, 1))
+                       for k, v in target_limits("ac").items()})
+        assert oc.verify_profile_win("ac", True) == []
+
+        limits["PPT LIMIT SLOW"] = 48.6                  # firmware left one behind
+        assert any("PPT LIMIT SLOW" in p for p in oc.verify_profile_win("ac", True))
+
         scheme["PERFEPP"] = (75, 33)                     # DC side not written
         assert any("PERFEPP" in p for p in oc.verify_profile_win("ac", True))
         scheme["PERFEPP"] = (75, 75)
@@ -206,6 +224,17 @@ def apply_test():
     print("PASS  apply_profile on Windows: commands, order, retry once, missing ryzenadj")
 
 
+def ryzenadj_test():
+    args = ["--stapm-limit=54000", "--tctl-temp=90"]
+    took = ("Successfully set stapm_limit to 54000\n"
+            "Successfully set tctl_temp to 90\n")
+    assert oc.ryzenadj_ok(2816, took, args), "the 88D2's exit code is not a signal"
+    assert not oc.ryzenadj_ok(0, "Successfully set stapm_limit to 54000\n", args)
+    assert not oc.ryzenadj_ok(1, "error: no ryzenadj driver", args)
+    assert oc.ryzenadj_ok(0, "", ["--power-saving"]), "a flag falls back to rc"
+    print("PASS  ryzenadj success comes from its stdout, not its exit code")
+
+
 def mode_test():
     with windows({}, {}, ac=False, mode="auto"):
         assert oc.source_profile() == "battery"
@@ -252,6 +281,7 @@ def main():
     parser_test()
     mapping_test()
     verify_test()
+    ryzenadj_test()
     apply_test()
     mode_test()
     guard_test()
