@@ -2305,6 +2305,18 @@ class Ops:
         except (OSError, subprocess.SubprocessError):
             return 1
 
+    def run_text(self, argv):
+        """run(), but keeps stdout: a tool may report success only there."""
+        if self.dry:
+            print("run   " + " ".join(argv))
+            return 0, ""
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True,
+                               errors="replace", timeout=60, **NO_WINDOW)
+            return r.returncode, (r.stdout or "")
+        except (OSError, subprocess.SubprocessError):
+            return 1, ""
+
 
 def igpu_dpm_path():
     """The amdgpu device that owns pp_dpm_fclk (card numbers are not stable;
@@ -2361,15 +2373,59 @@ def expected_limits(p):
     return want
 
 
+RYZENADJ_SET_RE = re.compile(r"^Successfully set (\w+) to\b", re.M)
+# The firmware may scale every power limit by one fixed factor before the SMU
+# reports it (the HP 88D2 answers 54000 with 48.6 W); it never reports more
+# than it was asked.
+FIRMWARE_RATIO = (0.80, 1.02)
+
+
+def ryzenadj_ok(rc, out, argv):
+    """Did ryzenadj's writes land? Its process status is not usable: v0.19.0 on
+    the 88D2 crashes (0xC0000005) once its writes land, and exits 2816 (0xB00)
+    in a console. libryzenadj prints "Successfully set <param> to <value>" per
+    argument, once the SMU accepted it, so that is the signal. A flag with no
+    value (--power-saving) has no such line: those fall back to the exit code.
+    """
+    asked = {a[2:].replace("-", "_").split("=", 1)[0]
+             for a in argv if a.startswith("--") and "=" in a}
+    done = set(RYZENADJ_SET_RE.findall(out))
+    if asked:
+        return asked <= done
+    return rc == 0
+
+
 def limit_problems(p, got):
-    """The PM-table fields that are not where profile `p` puts them."""
+    """The PM-table fields that are not where profile `p` puts them.
+
+    A firmware may apply one fixed ratio to every power limit before the SMU
+    reports it, so the power fields are also accepted when they all moved by
+    the same factor: that is the firmware's own scale, not a failed write.
+    A field left behind by the firmware, or one reported above what was asked,
+    is still a problem.
+    """
     if not got:
         return ["PM table unreadable"]
-    problems = []
-    for key, value in expected_limits(p).items():
-        if key not in got or abs(got[key] - value) > 1.5:
-            unit = "C" if key == "THM LIMIT CORE" else "W"
-            problems.append("%s %s != %g %s" % (key, got.get(key, "?"), value, unit))
+    want = expected_limits(p)
+    problems, power = [], {}
+    for key, value in want.items():
+        if key not in got:
+            return ["%s unreadable" % key]
+        if key == "THM LIMIT CORE":
+            if abs(got[key] - value) > 1.5:
+                problems.append("%s %s != %g C" % (key, got[key], value))
+        elif value:
+            power[key] = got[key] / value
+    if not power:
+        return problems
+    seen = sorted(power.values())
+    middle, lo, hi = seen[len(seen) // 2], seen[0], seen[-1]
+    if hi - lo <= 0.02 and FIRMWARE_RATIO[0] <= lo and hi <= FIRMWARE_RATIO[1]:
+        return problems                   # every limit moved by the firmware's ratio
+    for key, ratio in power.items():
+        if (abs(ratio - middle) > 0.02 or not FIRMWARE_RATIO[0] <= ratio
+                <= FIRMWARE_RATIO[1]):
+            problems.append("%s %g != %g W" % (key, got[key], want[key]))
     return problems
 
 
@@ -2620,7 +2676,7 @@ def apply_profile_win(name, ops, boost=True):
     p = PROFILES[name]
     plog("%s profile" % name.upper())
     exe = ryzenadj_exe()
-    problems = []
+    problems, rc, taken = [], 0, False
     for attempt in (1, 2):
         for alias, value in win_power_settings(p, boost):
             for flag in ("/setacvalueindex", "/setdcvalueindex"):
@@ -2631,8 +2687,9 @@ def apply_profile_win(name, ops, boost=True):
         if not exe:
             plog("WARN: ryzenadj.exe not found (install_win.ps1 -RyzenAdj, "
                  "or OMENCTL_RYZENADJ); SMU limits not set")
-        elif ops.run([exe] + p["ryzenadj"]) != 0:
-            plog("WARN: ryzenadj %s failed" % name)
+        else:
+            rc, out = ops.run_text([exe] + p["ryzenadj"])
+            taken = ryzenadj_ok(rc, out, p["ryzenadj"])   # a hint, not the verdict
         if nvidia_ready():
             for args in p["nvidia"]:
                 if ops.run(["nvidia-smi"] + args) != 0 and not ops.dry:
@@ -2648,6 +2705,12 @@ def apply_profile_win(name, ops, boost=True):
 
     print(">>> %s: %s" % (name.upper(), p["label"]))
     if problems:
+        if exe and not ops.dry:
+            # v0.19.0 on the 88D2 crashes (0xC0000005) once its writes land, and
+            # then exits 2816 in a console: its status says little about the SMU.
+            plog("WARN: ryzenadj %s: %s (rc=%d)" % (
+                name, "SMU accepted it, the read-back disagrees" if taken
+                else "no success reported", rc))
         plog("WARN: %s verify failed: %s" % (name, "; ".join(problems)))
         print("!!! %s: not fully applied (%s)" % (name.upper(), "; ".join(problems)))
     else:
