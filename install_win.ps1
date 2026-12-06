@@ -187,6 +187,20 @@ if (-not $NoProfileGuard -and (Test-Path (Join-Path $raDir "ryzenadj.exe"))) {
     Write-Output "task:      omenctl-profile (logon, AC/battery, resume, every 5 min)"
 }
 
+# `omenctl` should be a command, not a path. The value's kind is preserved, so
+# a REG_EXPAND_SZ PATH (%USERPROFILE%\...) is not turned into a literal one.
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+$rawPath = $envKey.GetValue("Path", "",
+    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$pathKind = [Microsoft.Win32.RegistryValueKind]::String
+try { $pathKind = $envKey.GetValueKind("Path") } catch { }
+$pathParts = @($rawPath -split ";" | Where-Object { $_ })
+if ($pathParts -notcontains $InstallDir) {
+    $envKey.SetValue("Path", (($pathParts + $InstallDir) -join ";"), $pathKind)
+    Write-Output "path:      $InstallDir added to the user PATH (open a new terminal)"
+}
+$envKey.Close()
+
 Write-Output ""
 Write-Output "installed: $InstallDir"
 Write-Output "python:    $Python"

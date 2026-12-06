@@ -185,6 +185,22 @@ def _driver_source():
     return None
 
 
+# WinRing0 is on Microsoft's blocklist of vulnerable drivers and is refused
+# under Memory Integrity. Both arrive here as a bare Win32 error, so they get a
+# sentence: without one, "StartService failed (1275)" is a dead end.
+_DRIVER_HINTS = {
+    5: " (access denied: run omenctl as administrator)",
+    577: " (WinRing0 was refused: turn off Memory Integrity in Windows Security,"
+         " reboot, then retry)",
+    1275: " (WinRing0 is on the driver blocklist: turn off Memory Integrity in"
+          " Windows Security, reboot, then retry)",
+}
+
+
+def _driver_hint(err):
+    return _DRIVER_HINTS.get(err, "")
+
+
 def _install_service():
     """Install and start R0OmenCtl. Returns True if this call created it."""
     src = _driver_source()
@@ -208,13 +224,16 @@ def _install_service():
                 SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, dst,
                 None, None, None, None, None)
             if not svc:
-                raise OSError("CreateService failed (%d)" % ctypes.get_last_error())
+                err = ctypes.get_last_error()
+                raise OSError("CreateService failed (%d)%s"
+                              % (err, _driver_hint(err)))
             created = True
         try:
             if not _adv.StartServiceW(svc, 0, None):
                 err = ctypes.get_last_error()
                 if err != ERROR_SERVICE_ALREADY_RUNNING:
-                    raise OSError("StartService failed (%d)" % err)
+                    raise OSError("StartService failed (%d)%s"
+                                  % (err, _driver_hint(err)))
         finally:
             _adv.CloseServiceHandle(svc)
     finally:
