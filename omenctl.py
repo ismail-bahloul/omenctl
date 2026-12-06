@@ -2408,11 +2408,13 @@ def ryzenadj_ok(rc, out, argv):
 def limit_problems(p, got):
     """The PM-table fields that are not where profile `p` puts them.
 
-    A firmware may apply one fixed ratio to every power limit before the SMU
-    reports it, so the power fields are also accepted when they all moved by
-    the same factor: that is the firmware's own scale, not a failed write.
-    A field left behind by the firmware, or one reported above what was asked,
-    is still a problem.
+    On Linux ryzen_smu reports what was asked, so every field must be within
+    the SMU's float rounding (1.5). On Windows the 88D2 reports 0.9x of the
+    power limits, so there the power fields are also accepted when they all
+    moved by the same factor: that is the firmware's own scale, not a failed
+    write. A field left behind by the firmware, or one reported above what was
+    asked, is still a problem. The ratio stays Windows-only: on Linux a uniform
+    rescale would be something else at work, and guard must not adopt it.
     """
     if not got:
         return ["PM table unreadable"]
@@ -2421,9 +2423,10 @@ def limit_problems(p, got):
     for key, value in want.items():
         if key not in got:
             return ["%s unreadable" % key]
-        if key == "THM LIMIT CORE":
+        if key == "THM LIMIT CORE" or not IS_WIN:
             if abs(got[key] - value) > 1.5:
-                problems.append("%s %s != %g C" % (key, got[key], value))
+                unit = "C" if key == "THM LIMIT CORE" else "W"
+                problems.append("%s %s != %g %s" % (key, got[key], value, unit))
         elif value:
             power[key] = got[key] / value
     if not power:

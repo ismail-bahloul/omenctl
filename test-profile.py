@@ -68,6 +68,14 @@ def verify_test():
         assert any("STAPM" in p for p in oc.verify_profile("ac", True, "wlan0"))
 
         limits["STAPM LIMIT"] = 28.0
+        # the Windows-only firmware ratio: on Linux a uniform 0.9x is not "took"
+        scaled = {k: (v if k == "THM LIMIT CORE" else round(v * 0.9, 1))
+                  for k, v in limits.items()}
+        oc.pm_limit_values = lambda: dict(scaled)
+        problems = oc.verify_profile("ac", True, "wlan0")
+        assert len([p for p in problems if "LIMIT" in p]) == 4, problems
+        oc.pm_limit_values = lambda: dict(limits)
+
         oc.wifi_ps_state = lambda iface: "on"
         assert any("wifi_ps" in p for p in oc.verify_profile("ac", True, "wlan0"))
     finally:
