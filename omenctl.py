@@ -1007,6 +1007,16 @@ def render(fans, cpu, gpu, regs, rpms, hist, width, paint, gpu_offset, ec57, pow
     return lines
 
 
+def fan_service(verb):
+    """start/stop the fan daemon quietly (the TUI's button). True on success."""
+    if IS_WIN:
+        script = os.path.abspath(__file__)
+        return (winrt.stop_daemon() if verb == "stop"
+                else winrt.start_daemon(sys.executable, script))
+    return subprocess.run(["systemctl", verb, "omenctl"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
 def cmd_service(args):
     """start / stop / restart the fan daemon, and enable / disable it at boot
     (both also act now). `stop`/`disable` leave the fans on the EC's own curve
@@ -1249,7 +1259,8 @@ class TuiCanvas:
     def __init__(self, stdscr):
         import curses
         self.win = stdscr
-        curses.set_escdelay(25)      # ms ncurses waits to tell Esc from an escape sequence
+        if hasattr(curses, "set_escdelay"):   # ncurses; not every PDCurses build has it
+            curses.set_escdelay(25)  # ms ncurses waits to tell Esc from an escape sequence
         curses.curs_set(0)
         curses.use_default_colors()
         load_theme()
@@ -1266,8 +1277,11 @@ class TuiCanvas:
         # ncurses only turns on mouse mode 1000 (press/release): a terminal then never
         # reports motion, so a drag would only show up on release. 1002 adds "motion
         # while a button is held"; the commands turn it off again on the way out.
-        sys.stdout.write("\x1b[?1002h")
-        sys.stdout.flush()
+        # Windows: PDCurses reads the console's own mouse events, which already carry
+        # motion; asking the terminal for xterm mouse reports would bypass it.
+        if not IS_WIN:
+            sys.stdout.write("\x1b[?1002h")
+            sys.stdout.flush()
 
     @staticmethod
     def _theme_stamp():
@@ -1820,8 +1834,8 @@ def tui_main(stdscr, args):
             verb = "stop" if action[1] else "start"
 
             def fans_job():
-                subprocess.run(["systemctl", verb, "omenctl"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
+                if not fan_service(verb):
+                    return "fans: %s failed (see omenctl doctor)" % verb
                 return "fans: handed to the EC" if verb == "stop" else "fans: omenctl owns them"
             feed.submit(fans_job)
             say("fans: %s…" % ("stopping" if verb == "stop" else "starting"))
@@ -2195,8 +2209,21 @@ def curve_main(stdscr, fan_key):
             rig.close()
 
 
+def import_curses(cmd):
+    """curses, or a way out that says how to get it (Windows has no _curses:
+    it comes from the windows-curses package, which install_win.ps1 adds)."""
+    try:
+        import curses
+        return curses
+    except ImportError:
+        if IS_WIN:
+            sys.exit("omenctl %s needs curses: rerun install_win.ps1, or "
+                     "`python -m pip install windows-curses`" % cmd)
+        raise
+
+
 def cmd_curve(args):
-    import curses
+    curses = import_curses("curve")
     if not sys.stdout.isatty():
         sys.exit("omenctl curve needs a terminal")
     use_direct_color()
@@ -2205,12 +2232,13 @@ def cmd_curve(args):
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\x1b[?1002l")
-        sys.stdout.flush()
+        if not IS_WIN:
+            sys.stdout.write("\x1b[?1002l")
+            sys.stdout.flush()
 
 
 def cmd_tui(args):
-    import curses
+    curses = import_curses("tui")
     if not sys.stdout.isatty():
         sys.exit("omenctl tui needs a terminal")
     use_direct_color()
@@ -2219,8 +2247,9 @@ def cmd_tui(args):
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\x1b[?1002l")
-        sys.stdout.flush()
+        if not IS_WIN:
+            sys.stdout.write("\x1b[?1002l")
+            sys.stdout.flush()
 
 
 # ---------------------------------------------------------------- profiles --
@@ -3634,11 +3663,8 @@ def main():
 
     args = ap.parse_args()
     if IS_WIN:
-        if args.cmd in ("tui", "watch", "probe"):
+        if args.cmd in ("watch", "probe"):
             sys.exit("omenctl %s: not implemented on Windows yet" % args.cmd)
-        if args.cmd == "curve":
-            sys.exit("omenctl curve: the editor needs curses; edit %s "
-                     "(the daemon reloads it when it changes)" % CURVE_FILE)
         if args.cmd == "run":
             winrt.reset_stop_event()
             _install_stop_watcher()

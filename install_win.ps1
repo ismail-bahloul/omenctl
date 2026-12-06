@@ -5,7 +5,8 @@ param(
     [switch]$KeepOmenMon,
     [switch]$NoStart,
     [string]$RyzenAdj,          # folder of the RyzenAdj Windows release (ryzenadj.exe + its DLLs/driver)
-    [switch]$NoProfileGuard
+    [switch]$NoProfileGuard,
+    [switch]$NoTui              # skip windows-curses (tui and curve then refuse to start)
 )
 $ErrorActionPreference = "Stop"
 
@@ -65,6 +66,43 @@ $pth = Get-ChildItem $pyDir -Filter "python*._pth" -ErrorAction SilentlyContinue
 if ($pth) {
     $lines = Get-Content $pth.FullName
     if ($lines -notcontains "..") { Add-Content $pth.FullName ".." }
+}
+
+# TUI: the Windows Python has no _curses; the windows-curses package provides it.
+# Windows PowerShell turns a native command's stderr into errors under "Stop".
+function Test-Python([string]$code) {
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $Python -c $code *> $null; return ($LASTEXITCODE -eq 0) }
+    finally { $ErrorActionPreference = $old }
+}
+if (-not $NoTui -and -not (Test-Python "import curses")) {
+    if (Test-Python "import pip") {
+        & $Python -m pip install --quiet windows-curses
+    } else {
+        # Embeddable Python: no pip. A wheel is a zip whose top level belongs on
+        # sys.path, and the directory of python.exe is on it.
+        $tag = (& $Python -c "import sys; print('cp%d%d' % sys.version_info[:2])").Trim()
+        $meta = Invoke-RestMethod "https://pypi.org/pypi/windows-curses/json"
+        $whl = $meta.urls | Where-Object { $_.filename -like "*-$tag-$tag-win_amd64.whl" } |
+            Select-Object -First 1
+        if ($whl) {
+            $tmp = Join-Path $env:TEMP "omenctl-windows-curses.zip"
+            Invoke-WebRequest -Uri $whl.url -OutFile $tmp
+            if ((Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $whl.digests.sha256) {
+                throw "windows-curses: SHA-256 mismatch on $($whl.filename)"
+            }
+            Expand-Archive -Path $tmp -DestinationPath (Split-Path $Python) -Force
+            Remove-Item $tmp
+        } else {
+            Write-Warning "windows-curses has no wheel for $tag"
+        }
+    }
+    if (Test-Python "import curses") {
+        Write-Output "curses:    windows-curses (omenctl tui, omenctl curve)"
+    } else {
+        Write-Warning "curses unavailable: 'omenctl tui' and 'omenctl curve' will not start (-NoTui to skip)"
+    }
 }
 
 # RyzenAdj: the whole release folder (ryzenadj.exe needs its DLLs and driver next to it).

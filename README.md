@@ -209,6 +209,11 @@ nothing: no ryzenadj write, and no `nvidia-smi` call to wake the dGPU.
 `-NoProfileGuard` skips the task. To remove it:
 `Unregister-ScheduledTask omenctl-profile`.
 
+The Windows Python has no `curses`, so the installer adds `windows-curses`
+for `tui` and `curve`: with pip when the interpreter has it, otherwise (the
+embeddable runtime) by unpacking the wheel from PyPI next to `python.exe`
+after checking its SHA-256. `-NoTui` skips it.
+
 The daemon and the logon task run under `pythonw.exe`, so no console window
 appears; their output goes to `%ProgramData%\omenctl\daemon.log`. `omenctl.cmd`
 in the install directory is the command-line entry point (run it from an
@@ -222,6 +227,8 @@ python omenctl.py doctor        # read-only self-check
 python omenctl.py profile auto|quiet|eco|perf   # ryzenadj + power scheme + nvidia-smi
 python omenctl.py profile perf -n                # dry run: print what would run
 python omenctl.py boost on|off   # = profile quiet|auto, as on Linux
+python omenctl.py tui            # live view, mode buttons, fan faders
+python omenctl.py curve cpu|gpu  # curve editor (or `c` in the TUI)
 python omenctl.py start          # daemon owns 0x2C/0x2D, writes 255 on stop
 python omenctl.py fan all 40     # manual percent (while the daemon runs)
 python omenctl.py fan all auto
@@ -248,10 +255,15 @@ As on Linux, every apply is read back and retried once; a mismatch is
 reported, not hidden. `doctor` checks `ryzenadj --info`, `nvidia-smi`, the
 three scheme settings and the guard task.
 
-Not ported yet: `tui`, `watch` (the guard task stands in for it), and the
-`curve` editor -- edit `%ProgramData%\omenctl\fans.json` instead; the daemon
-reloads it when it changes. `status -w` works in Windows
-Terminal (ANSI/VT is enabled by the backend).
+`tui` and `curve` are the Linux ones on `windows-curses`. The fan button
+starts and stops the supervised daemon instead of the systemd unit. The mouse
+comes from the console's own events (the xterm drag mode is not requested),
+and there is no KDE or Konsole scheme to follow, so the default colours are
+used; `NO_COLOR=1` works as on Linux. Run them from an elevated Windows
+Terminal, like every other command.
+
+Not ported yet: `watch` (the guard task stands in for it) and `probe`.
+`status -w` works in Windows Terminal (ANSI/VT is enabled by the backend).
 
 ### Caveats
 

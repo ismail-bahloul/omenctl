@@ -287,6 +287,54 @@ def lock_test():
     print("PASS  profile lock is the named mutex on Windows")
 
 
+def tui_service_test():
+    """The TUI's fan button drives the Windows supervisor, not systemctl."""
+    calls = []
+    old_run = oc.subprocess.run
+    oc.subprocess.run = lambda *a, **k: calls.append(("subprocess", a)) or None
+    try:
+        with windows({}, {}):
+            oc.winrt.stop_daemon = lambda: calls.append("stop") or True
+            oc.winrt.start_daemon = lambda py, script: calls.append(("start", script)) or False
+            assert oc.fan_service("stop") is True
+            assert oc.fan_service("start") is False          # a failure is reported
+    finally:
+        oc.subprocess.run = old_run
+    assert calls[0] == "stop", calls
+    assert calls[1][0] == "start" and calls[1][1].endswith("omenctl.py"), calls
+    assert not any(c[0] == "subprocess" for c in calls if isinstance(c, tuple)), calls
+    print("PASS  TUI fan button: supervisor start/stop on Windows, failure reported")
+
+
+def curses_missing_test():
+    """No windows-curses: a message that says how to get it, not a traceback."""
+    import builtins
+    real_import = builtins.__import__
+
+    def no_curses(name, *a, **k):
+        if name == "curses":
+            raise ImportError("No module named '_curses'")
+        return real_import(name, *a, **k)
+
+    builtins.__import__ = no_curses
+    try:
+        with windows({}, {}):
+            try:
+                oc.import_curses("tui")
+                raise AssertionError("import_curses must exit without curses")
+            except SystemExit as e:
+                assert "windows-curses" in str(e) and "tui" in str(e), e
+        oc.IS_WIN = False                     # Linux: the real ImportError surfaces
+        try:
+            oc.import_curses("tui")
+            raise AssertionError("expected ImportError")
+        except ImportError:
+            pass
+    finally:
+        builtins.__import__ = real_import
+    print("PASS  tui/curve without curses on Windows: install hint, no traceback")
+
+
 def main():
     parser_test()
     mapping_test()
@@ -297,6 +345,8 @@ def main():
     mode_test()
     guard_test()
     lock_test()
+    tui_service_test()
+    curses_missing_test()
 
 
 if __name__ == "__main__":
