@@ -89,10 +89,25 @@ if (-not $NoTui -and -not (Test-Python "import curses")) {
         if ($whl) {
             $tmp = Join-Path $env:TEMP "omenctl-windows-curses.zip"
             Invoke-WebRequest -Uri $whl.url -OutFile $tmp
-            if ((Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower() -ne $whl.digests.sha256) {
+            # Get-FileHash is missing from some 5.1 installs (a PowerShell 7
+            # Microsoft.PowerShell.Utility in PSModulePath shadows the 5.1 one),
+            # so the digest comes straight from .NET.
+            $sha = [System.BitConverter]::ToString(
+                [System.Security.Cryptography.SHA256]::Create().ComputeHash(
+                    [System.IO.File]::ReadAllBytes($tmp))).Replace("-", "").ToLower()
+            if ($sha -ne $whl.digests.sha256.ToLower()) {
                 throw "windows-curses: SHA-256 mismatch on $($whl.filename)"
             }
-            Expand-Archive -Path $tmp -DestinationPath (Split-Path $Python) -Force
+            # Expand-Archive is the same story (the 7.x Microsoft.PowerShell.
+            # Archive calls a .NET overload a 5.1 host does not have), so unzip
+            # with .NET and copy over whatever is already there.
+            $stage = Join-Path $env:TEMP "omenctl-windows-curses"
+            Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+            try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop }
+            catch { }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($tmp, $stage)
+            Copy-Item (Join-Path $stage "*") (Split-Path $Python) -Recurse -Force
+            Remove-Item -Recurse -Force $stage
             Remove-Item $tmp
         } else {
             Write-Warning "windows-curses has no wheel for $tag"
