@@ -35,22 +35,50 @@ power profiles and monitoring are portable to other AMD OMEN boards.
 
 ## Install
 
+### Arch Linux (AUR)
+
+```sh
+yay -S omenctl          # stable, from the latest tag
+sudo omenctl probe      # what this board supports (fan needs board 88D2)
+sudo systemctl enable --now omenctl
+```
+
+The package installs to `/usr` and does **not** enable the fan daemon for
+you: probe first, then enable. `omenctl-git` follows `main` instead, for
+testing unreleased commits.
+
+If you previously installed manually with `sudo ./install.sh`, remove that
+install first, or its `/etc/systemd/system/omenctl.service` will shadow the
+packaged unit:
+
+```sh
+sudo ./uninstall.sh
+sudo systemctl daemon-reload
+yay -S omenctl
+```
+
+### From source
+
 ```sh
 sudo ./install.sh
 ```
 
-This installs:
+This installs (under `PREFIX`, `/usr/local` by default):
 
-- `/usr/local/bin/omenctl`
-- `/usr/local/bin/omenctl-run.sh`
-- `/usr/local/bin/omenctl-tui` (the launcher behind the menu entry)
-- `/etc/systemd/system/omenctl.service`
-- `/usr/local/share/applications/omenctl.desktop` and the `omenctl` icon
+- `$PREFIX/bin/omenctl`
+- `$PREFIX/bin/omenctl-run.sh`
+- `$PREFIX/bin/omenctl-tui` (the launcher behind the menu entry)
+- the `omenctl.service` unit (`/etc/systemd/system/` for a `/usr/local`
+  install, `$PREFIX/lib/systemd/system/` otherwise)
+- `$PREFIX/share/applications/omenctl.desktop` and the `omenctl` icon
 
 and enables/starts the fan daemon. The fans move from the EC's own curve to the
 tuned curve in `omenctl.py`. The desktop entry opens `omenctl tui` in a
 terminal and escalates with `sudo` (passwordless if configured, otherwise the
 terminal asks).
+
+Packagers stage the tree without root or systemd:
+`PREFIX=/usr DESTDIR=$pkgdir ./install.sh` (see `make install` too).
 
 On a board that is not fan-verified, the installer leaves the fan daemon
 disabled and the power/probe commands usable; run `sudo omenctl probe` to see
