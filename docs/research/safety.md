@@ -30,6 +30,9 @@ ExecStart=/bin/sh /usr/local/bin/omenctl-run.sh
 ExecStopPost=/usr/bin/python3 /usr/local/bin/omenctl reset --raw
 ```
 
+(Shown for the default `/usr/local` install; a packaged `/usr` install
+substitutes its `PREFIX` in these paths — `install.sh` does it.)
+
 - **The wrapper** (`omenctl-run.sh`) outlives the daemon. It starts
   `omenctl run`, waits, then writes `255` no matter what happened. It also loads
   `ec_sys` with `write_support=1`, because nothing else does at boot.

@@ -1,10 +1,13 @@
+PREFIX ?= /usr/local
+DESTDIR ?=
+
 .PHONY: install uninstall test
 
 install:
-	./install.sh
+	PREFIX='$(PREFIX)' DESTDIR='$(DESTDIR)' ./install.sh
 
 uninstall:
-	./uninstall.sh
+	PREFIX='$(PREFIX)' ./uninstall.sh
 
 test:
 	python3 test-failpaths.py

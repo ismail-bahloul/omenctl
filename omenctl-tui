@@ -5,6 +5,8 @@
 # configured; otherwise the terminal is there to ask for the password.
 if command -v omenctl >/dev/null 2>&1; then
   omenctl_bin=$(command -v omenctl)
+elif [ -x /usr/bin/omenctl ]; then
+  omenctl_bin=/usr/bin/omenctl
 elif [ -x /usr/local/bin/omenctl ]; then
   omenctl_bin=/usr/local/bin/omenctl
 else
