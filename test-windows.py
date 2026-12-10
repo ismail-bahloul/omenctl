@@ -279,6 +279,23 @@ def guard_test():
     print("PASS  guard: no-op on target, applies on a switch or unreadable limits")
 
 
+def pkg_watts_test():
+    """win_pkg_watts reads the PPT VALUE rows the limits read-back ignores."""
+    import time
+    saved = list(oc._ryzenadj_info)
+    try:
+        with windows({}, {}):
+            oc._ryzenadj_info[:] = [time.monotonic(), oc.parse_ryzenadj_info(RYZENADJ_INFO)]
+            assert oc.win_pkg_watts() == 10.212, oc.win_pkg_watts()
+            oc._ryzenadj_info[:] = [time.monotonic(), {"STAPM VALUE": 9.871}]
+            assert oc.win_pkg_watts() == 9.871            # fallback row
+            oc._ryzenadj_info[:] = [time.monotonic(), {}]
+            assert oc.win_pkg_watts() is None
+    finally:
+        oc._ryzenadj_info[:] = saved
+    print("PASS  package watts from ryzenadj --info VALUE rows (fallback, none)")
+
+
 def lock_test():
     with windows({}, {}) as mutex:
         with oc.profile_lock():
@@ -344,6 +361,7 @@ def main():
     apply_test()
     mode_test()
     guard_test()
+    pkg_watts_test()
     lock_test()
     tui_service_test()
     curses_missing_test()

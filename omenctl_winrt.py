@@ -18,7 +18,6 @@ import ctypes
 import os
 import shutil
 import subprocess
-import sys
 import time
 import winreg
 
@@ -148,6 +147,17 @@ def data_dir():
         os.environ.get("ProgramData", r"C:\ProgramData"), "omenctl")
     os.makedirs(base, exist_ok=True)
     return base
+
+
+def rotate_log(path, max_bytes=1_000_000):
+    """Keep daemon.log to one backup generation: past max_bytes it becomes
+    path + '.old'. Best effort only -- a rotation that fails (the daemon
+    has the file open) must never stop a start."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".old")
+    except OSError:
+        pass
 
 
 def is_admin():
@@ -452,7 +462,6 @@ def rpms(rig):
 # ------------------------------------------------------------------ model --
 def model_info():
     """(product_name, board_name) from the SMBIOS registry keys."""
-    import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
                             r"HARDWARE\DESCRIPTION\System\BIOS") as key:
@@ -476,8 +485,9 @@ def power_state(ra, rig, pkg_w, cap, extender, mode):
         boost = bool(ac_boost)
     except OSError:
         boost = None
+    dgpu = "nvidia" if shutil.which("nvidia-smi") else None
     return {"gov": "n/a", "fmax": None, "boost": boost, "ac": ac, "mode": mode,
-            "dgpu": None, "dpm": None, "ra": ra, "pkg_w": pkg_w,
+            "dgpu": dgpu, "dpm": None, "ra": ra, "pkg_w": pkg_w,
             "bat_pct": pct, "bat_status": status, "bat_w": None, "bat_wh": None,
             "bat_cap": cap, "bat_extender": extender, "bat_cycles": None,
             "profile": None}
@@ -588,7 +598,9 @@ def start_daemon(python, script):
     if lock_held():
         return True
     reset_stop_event()
-    log = open(os.path.join(data_dir(), "daemon.log"), "ab")
+    log_path = os.path.join(data_dir(), "daemon.log")
+    rotate_log(log_path)
+    log = open(log_path, "ab")
     try:
         subprocess.Popen([_pythonw(python), script, "supervise"],
                          stdin=subprocess.DEVNULL,

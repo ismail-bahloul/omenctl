@@ -20,7 +20,7 @@ else
     UNITDIR="$PREFIX/lib/systemd/system"
 fi
 
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 if [ -z "$DESTDIR" ]; then
     [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo ./install.sh" >&2; exit 1; }

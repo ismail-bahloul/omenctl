@@ -53,7 +53,6 @@ import os
 import re
 import shutil
 import signal
-import shutil
 import socket
 import struct
 import subprocess
@@ -302,7 +301,7 @@ class Rig:
 
 
 if IS_WIN:
-    Rig = winrt.WinRig
+    Rig = winrt.WinRig  # noqa: F811
 
 
 def fan_temp(fan, cpu, gpu):
@@ -449,6 +448,25 @@ def curve_graph(thr, width=40, height=8, tmin=30, tmax=100):
 
 # ---------------------------------------------------------------- commands --
 
+def release_latch(rig):
+    """Hand both fans back to the EC: write 255 (RESET_VALUE) to both
+    setpoints and read both back. Every release path (reset, the daemon's
+    clean stop, the Windows supervisor) goes through here, so the contract
+    lives in one place. True only if both read back 255."""
+    ok = True
+    for reg in (SET_CPU, SET_GPU):
+        try:
+            rig.ec_write(reg, RESET_VALUE)
+            back = rig.ec_read(reg)[0]
+        except OSError as e:
+            print("reset: 0x%02X FAILED: %s" % (reg, e), flush=True)
+            ok = False
+            continue
+        print("reset: 0x%02X -> %d (readback %d)" % (reg, RESET_VALUE, back), flush=True)
+        ok = ok and back == RESET_VALUE
+    return ok
+
+
 def cmd_reset(args):
     """Hand the fans to the EC. By hand this must STICK, so a running daemon is
     stopped first (it would rewrite the setpoints within a second); the unit's
@@ -458,21 +476,12 @@ def cmd_reset(args):
             if not winrt.stop_daemon():
                 print("reset: could not stop the daemon; try `omenctl stop` first")
                 return 1
-        ok = True
         try:
             rig = Rig(0, writable=True)
         except OSError as e:
             print("reset: cannot open EC: %s" % e)
             return 1
-        for reg in (SET_CPU, SET_GPU):
-            try:
-                rig.ec_write(reg, RESET_VALUE)
-                back = rig.ec_read(reg)[0]
-                print("reset: 0x%02X -> %d (readback %d)" % (reg, RESET_VALUE, back))
-                ok = ok and back == RESET_VALUE
-            except OSError as e:
-                print("reset: 0x%02X FAILED: %s" % (reg, e))
-                ok = False
+        ok = release_latch(rig)
         rig.close()
         return 0 if ok else 1
     if not getattr(args, "raw", False) and subprocess.run(
@@ -481,21 +490,12 @@ def cmd_reset(args):
         print("stopped omenctl: fans are on the EC's own curve "
               "(systemctl start omenctl to take them back)")
         return rc
-    ok = True
     try:
         rig = Rig(0, writable=True)
     except OSError as e:
         print("reset: cannot open EC: %s" % e)
         return 1
-    for reg in (SET_CPU, SET_GPU):
-        try:
-            rig.ec_write(reg, RESET_VALUE)
-            back = rig.ec_read(reg)[0]
-            print("reset: 0x%02X -> %d (readback %d)" % (reg, RESET_VALUE, back))
-            ok = ok and back == RESET_VALUE
-        except OSError as e:
-            print("reset: 0x%02X FAILED: %s" % (reg, e))
-            ok = False
+    ok = release_latch(rig)
     rig.close()
     return 0 if ok else 1
 
@@ -886,6 +886,8 @@ def power_state(ra, rig, pkg_w, battery=None):
     = (capacity, extender) if the caller already read them from the EC."""
     cap, extender = battery or (battery_capacity(rig), battery_extender(rig))
     if IS_WIN:
+        if pkg_w is None:
+            pkg_w = win_pkg_watts()   # no RAPL on Windows: ryzenadj --info instead
         return winrt.power_state(ra, rig, pkg_w, cap, extender, read_mode())
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
     gov = sysfs(cpu0 + "scaling_governor")
@@ -2535,7 +2537,8 @@ def apply_profile(name, ops, boost=True):
             else:
                 for path in paths:
                     ops.write(path, v)
-        if ops.run(["/usr/bin/ryzenadj"] + p["ryzenadj"]) != 0:
+        ryzenadj = shutil.which("ryzenadj") or "/usr/bin/ryzenadj"
+        if ops.run([ryzenadj] + p["ryzenadj"]) != 0:
             plog("WARN: ryzenadj %s failed" % name)
         if nvidia_ready():
             for args in p["nvidia"]:
@@ -2625,16 +2628,30 @@ def win_pm_limit_values(fresh=False):
     if not fresh and now - _ryzenadj_info[0] < RYZENADJ_INFO_TTL:
         return dict(_ryzenadj_info[1])
     exe = ryzenadj_exe()
-    got = {}
+    parsed, got = {}, {}
     if exe:
         try:
             out = subprocess.run([exe, "--info"], capture_output=True, text=True,
                                  timeout=20, **NO_WINDOW).stdout
-            got = {k: v for k, v in parse_ryzenadj_info(out).items() if k in PM_LIMITS}
+            parsed = parse_ryzenadj_info(out)
+            got = {k: v for k, v in parsed.items() if k in PM_LIMITS}
         except (OSError, subprocess.SubprocessError):
             pass
-    _ryzenadj_info[:] = [now, got]
+    _ryzenadj_info[:] = [now, parsed]     # full table: win_pkg_watts reads it too
     return dict(got)
+
+
+def win_pkg_watts():
+    """Package watts on Windows, from the same ryzenadj --info the limits
+    come from: PPT VALUE FAST is the measured package power over the fast
+    PPT window (STAPM VALUE is the sustained tracker). None without
+    ryzenadj or when the table has neither row."""
+    win_pm_limit_values()
+    full = _ryzenadj_info[1]
+    for name in ("PPT VALUE FAST", "STAPM VALUE"):
+        if full.get(name) is not None:
+            return full[name]
+    return None
 
 
 def parse_powercfg_query(text):
@@ -3188,14 +3205,9 @@ def cmd_run(args):
 
     # clean stop: release the latch ourselves before the unit's stop path runs
     if IS_WIN:
-        try:
-            for reg in (SET_CPU, SET_GPU):
-                rig.ec_write(reg, RESET_VALUE)
-            print("reset: 0x2C/0x2D -> 255", flush=True)
-        except OSError as e:
-            print("reset on exit failed: %s" % e, flush=True)
-        finally:
-            rig.close()
+        if not release_latch(rig):
+            print("reset on exit incomplete (see above)", flush=True)
+        rig.close()
         return 0
     rig.close()
     args.raw = True                      # we ARE the daemon: only write the 255s
@@ -3236,13 +3248,15 @@ def cmd_supervise(args):
         return rc
     try:
         rig = Rig(0, writable=True)
-        for reg in (SET_CPU, SET_GPU):
-            rig.ec_write(reg, RESET_VALUE)
+        ok = release_latch(rig)
         rig.close()
-        print("supervisor: released 0x2C/0x2D -> 255", flush=True)
     except OSError as e:
         print("supervisor: release failed: %s" % e, flush=True)
         return 1
+    if not ok:
+        print("supervisor: release incomplete (see above)", flush=True)
+        return 1
+    print("supervisor: released 0x2C/0x2D -> 255", flush=True)
     return rc
 
 
@@ -3420,14 +3434,9 @@ def cmd_doctor(_args):
     else:
         line("FAIL", "ryzen_smu", "PM table unreadable (%s)" % PM_TABLE)
 
-    if os.access("/usr/bin/ryzenadj", os.X_OK):
-        line("OK", "ryzenadj", "/usr/bin/ryzenadj")
-    else:
-        found = shutil.which("ryzenadj")
-        if found:
-            line("WARN", "ryzenadj", "%s, but apply_profile uses /usr/bin/ryzenadj" % found)
-        else:
-            line("FAIL", "ryzenadj", "missing (the SMU limits cannot be written)")
+    found = shutil.which("ryzenadj")
+    line("OK" if found else "FAIL", "ryzenadj",
+         found or "missing (the SMU limits cannot be written)")
 
     pci = dgpu_pci()
     if not pci:
@@ -3585,8 +3594,9 @@ def main():
     if IS_WIN:
         _apply_win_paths()
         if sys.stdout is None or sys.stderr is None:
-            _log = open(os.path.join(winrt.data_dir(), "daemon.log"), "a",
-                        encoding="utf-8", buffering=1)
+            _log_path = os.path.join(winrt.data_dir(), "daemon.log")
+            winrt.rotate_log(_log_path)
+            _log = open(_log_path, "a", encoding="utf-8", buffering=1)
             if sys.stdout is None:
                 sys.stdout = _log
             if sys.stderr is None:
