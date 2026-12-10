@@ -13,7 +13,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax
-        run: python3 -m py_compile omenctl.py omenctl_winrt.py test-failpaths.py test-render.py test-profile.py test-windows.py
+        run: python3 -m py_compile omenctl.py omenctl_winrt.py test-failpaths.py test-render.py test-profile.py test-windows.py test-winrt.py
+      - name: Lint (pyflakes rules)
+        run: |
+          python3 -m pip install ruff
+          python3 -m ruff check --select F omenctl.py omenctl_winrt.py test-*.py
+      - name: Shell scripts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh uninstall.sh omenctl-run.sh omenctl-tui
       - name: Failure paths
         run: python3 test-failpaths.py
       - name: Layout, theme and curve
@@ -22,3 +30,24 @@ jobs:
         run: python3 test-profile.py
       - name: Windows profile path (simulated)
         run: python3 test-windows.py
+      - name: WinRT backend (stubbed bindings)
+        run: python3 test-winrt.py
+      - name: Packaging staging smoke test
+        run: |
+          PREFIX=/usr DESTDIR=/tmp/omenctl-pkg ./install.sh
+          test -x /tmp/omenctl-pkg/usr/bin/omenctl
+          test -x /tmp/omenctl-pkg/usr/bin/omenctl-run.sh
+          test -x /tmp/omenctl-pkg/usr/bin/omenctl-tui
+          for u in omenctl.service omenctl-profile.service omenctl-profile.timer omenctl-watch.service; do
+            test -f "/tmp/omenctl-pkg/usr/lib/systemd/system/$u"
+          done
+          grep -qx 'ExecStart=/bin/sh /usr/bin/omenctl-run.sh' /tmp/omenctl-pkg/usr/lib/systemd/system/omenctl.service
+          grep -qx 'ExecStopPost=/usr/bin/python3 /usr/bin/omenctl reset --raw' /tmp/omenctl-pkg/usr/lib/systemd/system/omenctl.service
+          grep -qx 'ExecStart=/usr/bin/omenctl profile guard' /tmp/omenctl-pkg/usr/lib/systemd/system/omenctl-profile.service
+          grep -qx 'ExecStart=/usr/bin/omenctl watch' /tmp/omenctl-pkg/usr/lib/systemd/system/omenctl-watch.service
+          if grep -rq '/usr/local' /tmp/omenctl-pkg/usr/lib/systemd/system/ /tmp/omenctl-pkg/usr/bin/omenctl-run.sh; then
+            echo "stale /usr/local path in packaged units/wrapper"
+            exit 1
+          fi
+      - name: PowerShell syntax
+        run: pwsh -NoProfile -Command '$bad=@(); foreach ($f in @("install_win.ps1","uninstall_win.ps1","extract_driver.ps1")) { $tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs); if ($errs) { $bad += $errs } }; if ($bad) { $bad | ForEach-Object { Write-Output $_.Message }; exit 1 }; Write-Output "ps1 syntax ok"'

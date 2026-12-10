@@ -14,3 +14,4 @@ test:
 	python3 test-render.py
 	python3 test-profile.py
 	python3 test-windows.py
+	python3 test-winrt.py
