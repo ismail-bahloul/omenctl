@@ -69,6 +69,8 @@ except ImportError:          # Windows: no syslog; it becomes a no-op
     syslog = _NullSyslog()
 import time
 
+__version__ = "0.7.1"
+
 IS_WIN = os.name == "nt"
 if IS_WIN:
     import omenctl_winrt as winrt
@@ -3600,6 +3602,8 @@ def main():
         description="Fans and power for HP OMEN laptops: fan control is "
                     "board-gated; power profiles and monitoring are portable. "
                     "(Design notes: see the top of omenctl.py.)")
+    ap.add_argument("--version", action="version",
+                    version="omenctl %s" % __version__)
     sub = ap.add_subparsers(dest="cmd", required=True, title="commands",
                             metavar="COMMAND")
     p = sub.add_parser("doctor", help="read-only self-check: model, EC, SMU, dGPU, WiFi, units")

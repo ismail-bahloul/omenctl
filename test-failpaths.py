@@ -105,6 +105,10 @@ def check(name, cond, extra=""):
 def main():
     CPU, GPU = 0x2C, 0x2D
     ok = []
+    import re
+    ok.append(check("__version__ is a release triple (bump it with the tag)",
+                    bool(re.fullmatch(r"\d+\.\d+\.\d+", oc.__version__)),
+                    oc.__version__))
     rc, w, r, out = run(lambda n: ("readfail",) if n <= 4 else ("ok", 50, 50), 6)
     ok.append(check("3+ EC read failures force both fans to 100 %",
                     (CPU, 100) in w and (GPU, 100) in w))
