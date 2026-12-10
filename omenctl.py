@@ -1082,6 +1082,22 @@ class Monitor:
                       paint, self.gpu_offset, d["ec57"], d["power"], live, d["manual"])
 
 
+def _power_json(p):
+    return {"cpu_pkg_w": None if p["pkg_w"] is None else round(p["pkg_w"], 2),
+            "governor": p["gov"], "max_mhz": p["fmax"] and p["fmax"] // 1000,
+            "boost": p["boost"], "igpu_dpm": p["dpm"], "dgpu_driver": p["dgpu"],
+            "limits": {k: round(v, 1) for k, v in p["ra"].items()}}
+
+
+def _battery_json(p):
+    cap = p["bat_cap"]
+    return {"percent": p["bat_pct"], "status": p["bat_status"],
+            "power_w": p["bat_w"], "cycles": p["bat_cycles"],
+            "design_wh": cap and round(cap[0], 2), "full_wh": cap and round(cap[1], 2),
+            "health_percent": cap and round(100.0 * cap[1] / cap[0], 1),
+            "adaptive_extender": p["bat_extender"]}
+
+
 def state_json(d):
     """The sample as a plain dict, for `status --json` (and future GUIs)."""
     p, regs = d["power"], d["regs"]
@@ -1091,19 +1107,11 @@ def state_json(d):
                       "fan_percent": None if regs[i] == RESET_VALUE else regs[i],
                       "fan_rpm": d["rpms"][i], "owned_by_omenctl": regs[i] != RESET_VALUE,
                       "manual": d["manual"].get(SET_CPU if i == 0 else SET_GPU)}
-    cap = p["bat_cap"]
     return {
         "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
         "fans": fans,
-        "power": {"cpu_pkg_w": None if p["pkg_w"] is None else round(p["pkg_w"], 2),
-                  "governor": p["gov"], "max_mhz": p["fmax"] and p["fmax"] // 1000,
-                  "boost": p["boost"], "igpu_dpm": p["dpm"], "dgpu_driver": p["dgpu"],
-                  "limits": {k: round(v, 1) for k, v in p["ra"].items()}},
-        "battery": {"percent": p["bat_pct"], "status": p["bat_status"],
-                    "power_w": p["bat_w"], "cycles": p["bat_cycles"],
-                    "design_wh": cap and round(cap[0], 2), "full_wh": cap and round(cap[1], 2),
-                    "health_percent": cap and round(100.0 * cap[1] / cap[0], 1),
-                    "adaptive_extender": p["bat_extender"]}}
+        "power": _power_json(p),
+        "battery": _battery_json(p)}
 
 
 def daemon_running():
@@ -1145,9 +1153,64 @@ def cmd_fan(args):
     return 0
 
 
+def status_degraded(args):
+    """`status` on a board without a verified fan map: power and monitoring
+    only. The fan section is omitted outright (its EC offsets were measured
+    on 88D2 only) rather than filled with unverified bytes, and no Rig is
+    constructed -- battery capacity/extender, which live at EC offsets,
+    stay unknown. The thermal picture still comes from `doctor` (hwmon)."""
+    import json
+
+    pkg = PkgPower()
+
+    def sample_power():
+        return power_state(pm_limit_values(), None, pkg.watts(),
+                           battery=(None, None))
+
+    if args.json:
+        while True:
+            p = sample_power()
+            print(json.dumps({
+                "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
+                "fans": {}, "power": _power_json(p), "battery": _battery_json(p)}),
+                flush=True)
+            if not args.watch:
+                return 0
+            time.sleep(1)
+    tty = sys.stdout.isatty()
+    paint = _color(tty and "NO_COLOR" not in os.environ)
+    if args.watch and tty:
+        sys.stdout.write("\033[?1049h\033[?25l")        # alt screen, hide cursor
+    try:
+        while True:
+            width = max(40, min(shutil.get_terminal_size((80, 24)).columns, 78)) - 2
+            bar_w = max(8, min(24, width - 46))
+            lines = [paint("1", " Omenctl status (power only: fan control is "
+                                "not verified on this board)"),
+                     paint("90", " run `sudo omenctl probe` for the capability report")]
+            lines += render_power(sample_power(), bar_w, paint, width)
+            if not args.watch:
+                print("\n".join(lines))
+                return 0
+            if tty:
+                sys.stdout.write("\033[H" + "".join(l + "\033[K\n" for l in lines)
+                                 + "\033[J")
+            else:
+                print("\n".join(lines))
+            sys.stdout.flush()
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if args.watch and tty:
+            sys.stdout.write("\033[?25h\033[?1049l")
+
+
 def cmd_status(args):
     import json
     import shutil                 # lazy: the fan daemon never needs these
+    if not model_supported()[0]:
+        return status_degraded(args)
     mon = Monitor(args.gpu_offset)
     if args.json:
         while True:
@@ -2305,9 +2368,9 @@ PM_TABLE = "/sys/kernel/ryzen_smu_drv/pm_table"
 SUPPORTED_PRODUCT = "OMEN Laptop 15-en1"       # prefix of DMI product_name
 SUPPORTED_BOARDS = ("88D2",)                   # DMI board_name verified so far
 FAN_COMMANDS = frozenset({
-    "run", "fan", "curve", "tui", "status", "start", "stop", "restart",
+    "run", "fan", "curve", "tui", "start", "stop", "restart",
     "enable", "disable", "reset",
-})
+})  # status is excluded: unrun on unverified boards it degrades to power only
 LEGACY_BOOST = "/var/lib/omenctl/boost"   # older per-setting files, migrated once
 LEGACY_ECO = "/var/lib/omenctl/eco"
 
@@ -3293,16 +3356,79 @@ def check_fan_board(cmd):
     ok, product, board = model_supported()
     if ok:
         return
+    tail = ("run `omenctl doctor` and `omenctl probe --json` and open an "
+            "issue with both outputs." if IS_WIN else
+            "run `sudo omenctl probe` and open an issue with its output plus:\n"
+            "  cat /sys/class/dmi/id/{product_name,board_name,bios_version}")
     sys.exit(
         "omenctl: `%s` needs a verified fan board. The EC fan map was measured "
         "only on the %s*xxx (board %s).\n"
         "  this machine: product=%r board=%r\n"
         "Power and monitoring still work: `sudo omenctl profile ...`, "
         "`sudo omenctl boost ...`, `sudo omenctl probe`.\n"
-        "To report this board, run `sudo omenctl probe` and open an issue with "
-        "its output plus:\n"
-        "  cat /sys/class/dmi/id/{product_name,board_name,bios_version}"
-        % (cmd, SUPPORTED_PRODUCT, "/".join(SUPPORTED_BOARDS), product, board))
+        "To report this board, %s"
+        % (cmd, SUPPORTED_PRODUCT, "/".join(SUPPORTED_BOARDS), product, board, tail))
+
+
+def probe_win(args):
+    """Windows half of `probe`: the same capability verdict from registry,
+    ryzenadj.exe, nvidia-smi and the WinRing0 driver source. Read-only."""
+    fan_ok, product, board = model_supported()
+    lim = pm_limit_values()
+    ra = ryzenadj_exe()
+    smi = shutil.which("nvidia-smi")
+    driver = winrt._driver_source()
+    p = winrt.power_state(lim, None, None, None, None, read_mode())
+    bat = ("%d%% %s" % (p["bat_pct"], p["bat_status"]) if p["bat_pct"] is not None
+           else None)
+    data = {
+        "model": product or "?",
+        "board": board or "?",
+        "bios": winrt.bios_version() or "?",
+        "fan_control": bool(fan_ok),
+        "power": bool(lim) and bool(ra),
+        "ryzen_smu": bool(lim),       # limits readable (via ryzenadj --info)
+        "ryzenadj": ra,
+        "driver": driver,
+        "dgpu": smi,
+        "dgpu_pci": None,
+        "wifi": None,
+        "platform_profile": None,
+        "ec_sys": None,
+        "admin": winrt.is_admin(),
+        "omenmon_running": winrt.omenmon_running(),
+        "battery": bat,
+    }
+    data["verdict"] = (
+        "full (fans + power)" if data["fan_control"] and data["power"]
+        else "power + monitoring" if data["power"]
+        else "monitoring only")
+    if args.json:
+        print(json.dumps(data, sort_keys=True))
+        return 0
+    print("model:  %s" % data["model"])
+    print("board:  %s" % data["board"])
+    print("bios:   %s" % data["bios"])
+    print("fan control: %s" % (
+        "yes (verified %s)" % data["board"] if fan_ok
+        else "no (board not verified; fan commands are disabled)"))
+    print("power:  %s" % (
+        "yes (SMU limits via %s)" % ra if data["power"]
+        else "no (need ryzenadj.exe and a readable PM table)"))
+    print("driver: %s" % (driver or "not found (set OMENCTL_WINRING0_SYS)"))
+    print("dgpu:   nvidia-smi %s" % (smi or "not found"))
+    print("omenmon: %s" % ("running (stop it before the daemon)"
+                            if data["omenmon_running"] else "not running"))
+    print("admin:  %s" % ("yes" if data["admin"] else "no (run elevated)"))
+    if bat:
+        print("battery: %s" % bat)
+    print("verdict: %s" % data["verdict"])
+    if not fan_ok:
+        print()
+        print("fan control is board-gated; run `omenctl doctor` and "
+              "`omenctl probe --json` and open an issue with both outputs "
+              "if another board should be measured.")
+    return 0
 
 
 def cmd_probe(args):
@@ -3311,6 +3437,8 @@ def cmd_probe(args):
     It never writes the EC, the SMU or an EFI variable. Intended for support
     requests on boards that are not fan-verified yet.
     """
+    if IS_WIN:
+        return probe_win(args)
     fan_ok, product, board = model_supported()
     lim = pm_limit_values()
     ryzenadj = shutil.which("ryzenadj")
@@ -3677,8 +3805,8 @@ def main():
 
     args = ap.parse_args()
     if IS_WIN:
-        if args.cmd in ("watch", "probe"):
-            sys.exit("omenctl %s: not implemented on Windows yet" % args.cmd)
+        if args.cmd == "watch":       # the profile guard task stands in for it
+            sys.exit("omenctl watch: not implemented on Windows yet")
         if args.cmd == "run":
             winrt.reset_stop_event()
             _install_stop_watcher()

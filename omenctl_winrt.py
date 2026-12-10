@@ -472,6 +472,16 @@ def model_info():
     return product, board
 
 
+def bios_version():
+    """BIOS version string from the same registry key as model_info."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+            return winreg.QueryValueEx(key, "BIOSVersion")[0]
+    except OSError:
+        return ""
+
+
 # ------------------------------------------------------------------ power --
 def power_state(ra, rig, pkg_w, cap, extender, mode):
     st = _PowerStatus()

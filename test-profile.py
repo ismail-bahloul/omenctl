@@ -126,15 +126,70 @@ def stored_mode_test():
 
 
 def capability_gate_test():
-    """Fan commands are board-gated; power, doctor and probe are not."""
+    """Fan commands are board-gated; power, doctor and probe are not.
+    Status is not gated either: it degrades to power-only (see below)."""
     from types import SimpleNamespace
-    for cmd in ("run", "fan", "curve", "tui", "status", "start", "stop",
+    for cmd in ("run", "fan", "curve", "tui", "start", "stop",
                 "restart", "enable", "disable", "reset"):
         assert oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
     assert not oc.command_needs_fan_board(SimpleNamespace(cmd="reset", raw=True))
-    for cmd in ("doctor", "probe", "profile", "boost", "watch"):
+    for cmd in ("status", "doctor", "probe", "profile", "boost", "watch"):
         assert not oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
-    print("PASS  capability gate: fan commands gated; power/probe are not")
+    print("PASS  capability gate: fan commands gated; status degraded, power/probe not")
+
+
+def degraded_status_test():
+    """On an unverified board, status shows power+monitoring and no fans,
+    and never constructs a Monitor (which would open the EC Rig)."""
+    import contextlib
+    import io
+    import json
+    from types import SimpleNamespace
+
+    canned = {"gov": "schedutil", "fmax": 4465000, "boost": True, "ac": True,
+              "mode": "auto", "dgpu": "nvidia", "dpm": None,
+              "ra": {"STAPM LIMIT": 28.0, "PPT LIMIT FAST": 36.0,
+                     "PPT LIMIT SLOW": 28.0, "PPT LIMIT APU": 22.0,
+                     "THM LIMIT CORE": 85.0},
+              "pkg_w": 12.5, "bat_pct": 87, "bat_status": "Full", "bat_w": None,
+              "bat_wh": 61.0, "bat_cap": None, "bat_extender": None,
+              "bat_cycles": None, "profile": "balanced"}
+
+    class FakePkg:
+        def watts(self, settle=0.3):
+            return None
+
+    def boom(*a, **k):
+        raise AssertionError("Monitor must not be constructed when degraded")
+
+    old = (oc.model_supported, oc.PkgPower, oc.pm_limit_values,
+           oc.power_state, oc.Monitor)
+    oc.model_supported = lambda: (False, "Other Laptop", "XXXX")
+    oc.PkgPower = FakePkg
+    oc.pm_limit_values = lambda: canned["ra"]
+    oc.power_state = lambda ra, rig, pkg_w, battery=None: canned
+    oc.Monitor = boom
+    try:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc.cmd_status(SimpleNamespace(json=True, watch=False, gpu_offset=3.0))
+        data = json.loads(out.getvalue())
+        assert rc == 0, out.getvalue()
+        assert data["fans"] == {}, data
+        assert data["power"]["limits"]["STAPM LIMIT"] == 28.0, data
+        assert data["mode"] == "auto" and data["source"] == "ac", data
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc.cmd_status(SimpleNamespace(json=False, watch=False, gpu_offset=3.0))
+        text = out.getvalue()
+        assert rc == 0, text
+        assert "power only" in text and "Power" in text, text
+        assert "Thermal" not in text, text   # no fan section at all
+    finally:
+        (oc.model_supported, oc.PkgPower, oc.pm_limit_values,
+         oc.power_state, oc.Monitor) = old
+    print("PASS  status degraded on unverified board: power only, no Rig, no fans section")
 
 
 def probe_test():
@@ -181,6 +236,7 @@ def main():
     target_test()
     stored_mode_test()
     capability_gate_test()
+    degraded_status_test()
     probe_test()
     return 0
 
