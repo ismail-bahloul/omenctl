@@ -16,8 +16,9 @@ power profiles and monitoring are portable to other AMD OMEN boards.
 >
 > **Power and monitoring are portable.** `profile`, `boost`, `watch`, `doctor`
 > and `probe` use `ryzen_smu`/`ryzenadj`, sysfs and `nvidia-smi`; they do not
-> touch the EC fan map and work on other AMD OMEN boards. `status` and `tui`
-> are still fan-centric and gated for now.
+> touch the EC fan map and work on other AMD OMEN boards. `status` works
+> everywhere but shows only the power/battery sections on an unverified
+> board (no fan section); `tui` remains fan-gated.
 >
 > The fan setpoints are a latch: a dead writer leaves them frozen. Every stop
 > path therefore writes `255`, which hands the fans back to the EC's own
@@ -109,9 +110,9 @@ sudo omenctl start|stop|restart|enable|disable          # the fan daemon
 
 | Capability | Commands | Boards |
 |---|---|---|
-| fan control | `fan`, `curve`, `tui`, `status`, `start`/`stop`, `run` | a verified fan map only (`88D2`) |
-| power | `profile`, `boost`, `watch` | any board with `ryzen_smu` + `ryzenadj` |
-| monitoring | `doctor`, `probe` | any board |
+| fan control | `fan`, `curve`, `tui`, `start`/`stop`, `run` | a verified fan map only (`88D2`) |
+| power | `profile`, `boost`, `watch` | any board with `ryzen_smu` + `ryzenadj` (Windows: `ryzenadj.exe`) |
+| monitoring | `doctor`, `probe`, `status` | any board (`status` drops the fan section off verified boards) |
 | dGPU | part of `profile` | any board with NVIDIA |
 
 `sudo omenctl probe` prints which of these this machine supports, in text or
@@ -302,7 +303,9 @@ and there is no KDE or Konsole scheme to follow, so the default colours are
 used; `NO_COLOR=1` works as on Linux. Run them from an elevated Windows
 Terminal, like every other command.
 
-Not ported yet: `watch` (the guard task stands in for it) and `probe`.
+Not ported: `watch` (the guard task stands in for it). `probe` is ported
+(model/BIOS from the registry, WinRing0 driver source, `ryzenadj.exe`,
+`nvidia-smi`, OmenMon, admin).
 `status -w` works in Windows Terminal (ANSI/VT is enabled by the backend).
 
 ### Caveats
@@ -319,8 +322,9 @@ Not ported yet: `watch` (the guard task stands in for it) and `probe`.
   Windows ACPI driver can still consume a response; reads then fall back to the
   data port, the same strategy OmenMon uses.
 - `status` reads RPMs and temperatures from the EC, and the SMU limits from
-  `ryzenadj --info` (cached 5 s). The package power, governor and GPU
-  performance states are Linux features and show as unknown on Windows.
+  `ryzenadj --info` (cached 5 s). Package power comes from the same table
+  (`PPT VALUE FAST`); the governor and GPU performance states are Linux
+  features and show as unknown on Windows.
 - `ryzenadj.exe` loads its own WinRing0 copy. It exposes the same device
   (`\\.\WinRing0_1_2_0`) as the fan daemon's, so whichever loads first is
   shared.
