@@ -55,6 +55,15 @@ if (-not $Python) {
     $url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip"
     Write-Output "downloading $url"
     Invoke-WebRequest -Uri $url -OutFile $zip
+    # Verify the interpreter before expanding and running it: ~15 MB of
+    # native code. Same .NET digest as the windows-curses wheel below
+    # (Get-FileHash is unreliable on some 5.1 installs, see there).
+    $sha = [System.BitConverter]::ToString(
+        [System.Security.Cryptography.SHA256]::Create().ComputeHash(
+            [System.IO.File]::ReadAllBytes($zip))).Replace("-", "").ToLower()
+    if ($sha -ne "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb") {
+        throw "python embed zip: SHA-256 mismatch (got $sha)"
+    }
     New-Item -ItemType Directory -Force -Path $pyDir | Out-Null
     Expand-Archive -Path $zip -DestinationPath $pyDir -Force
     $Python = Join-Path $pyDir "python.exe"
