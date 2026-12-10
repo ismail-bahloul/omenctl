@@ -1,0 +1,17 @@
+# Omenctl profile guard timer: re-apply the stored mode shortly after boot
+# (when the firmware has seeded its own limits) and then every 5 minutes,
+# like the Windows guard task. Same cadence the firmware drift was measured
+# at (docs/research/power-limits.md).
+
+[Unit]
+Description=Omenctl (periodic stored-mode guard)
+Documentation=https://github.com/ismail-bahloul/omenctl
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=omenctl-profile.service
+
+[Install]
+WantedBy=timers.target

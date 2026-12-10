@@ -38,16 +38,18 @@ install -Dm644 "$HERE/omenctl.desktop" \
 install -Dm644 "$HERE/icons/hicolor/scalable/apps/omenctl.svg" \
     "$DESTDIR$PREFIX/share/icons/hicolor/scalable/apps/omenctl.svg"
 
-# omenctl.service and omenctl-run.sh name the binary by its installed path;
+# omenctl-run.sh and the units name the binary by its installed path;
 # substitute PREFIX into the installed copies (the repo copies keep the
 # /usr/local default). This is the only path rewriting, and it lives here so
 # packagers (PKGBUILD) just call this script instead of reimplementing it.
 sed "s|/usr/local|$PREFIX|g" "$HERE/omenctl-run.sh" \
     > "$DESTDIR$PREFIX/bin/omenctl-run.sh"
 chmod 755 "$DESTDIR$PREFIX/bin/omenctl-run.sh"
-sed "s|/usr/local|$PREFIX|g" "$HERE/omenctl.service" \
-    > "$DESTDIR$UNITDIR/omenctl.service"
-chmod 644 "$DESTDIR$UNITDIR/omenctl.service"
+for unit in omenctl.service omenctl-profile.service omenctl-watch.service \
+            omenctl-profile.timer; do
+    sed "s|/usr/local|$PREFIX|g" "$HERE/$unit" > "$DESTDIR$UNITDIR/$unit"
+    chmod 644 "$DESTDIR$UNITDIR/$unit"
+done
 
 if [ -n "$DESTDIR" ]; then
     echo "omenctl staged under $DESTDIR$PREFIX (systemd not touched)."
@@ -64,3 +66,12 @@ else
     echo "omenctl installed, but the fan daemon is not available on this board."
     echo "Power and monitoring still work: sudo omenctl probe / profile ..."
 fi
+
+# Power persistence, on every board: re-apply the stored mode at boot and
+# every 5 minutes (timer + oneshot service), and the instant the firmware
+# drifts the limits (watcher). The watcher unit skips itself where there is
+# no platform_profile node.
+systemctl enable omenctl-profile.service omenctl-profile.timer \
+    omenctl-watch.service >/dev/null 2>&1 || true
+systemctl start omenctl-profile.service omenctl-profile.timer \
+    omenctl-watch.service >/dev/null 2>&1 || true

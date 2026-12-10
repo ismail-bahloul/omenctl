@@ -1,0 +1,19 @@
+# Omenctl SMU drift watcher: re-applies the stored mode the instant a
+# platform_profile write or a silent firmware drift moves the SMU limits
+# (docs/research/power-limits.md). inotify needs the platform_profile node,
+# so the unit is skipped on boards that do not expose one; the 5-minute
+# timer above still covers those.
+
+[Unit]
+Description=Omenctl (SMU drift watcher)
+Documentation=https://github.com/ismail-bahloul/omenctl
+ConditionPathExists=/sys/class/platform-profile/platform-profile-0/profile
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/omenctl watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

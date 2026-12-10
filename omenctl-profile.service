@@ -1,0 +1,17 @@
+# Omenctl, re-apply the stored power mode. The firmware puts its own SMU
+# limits back after boot, on platform_profile writes, and silently a minute
+# or two after an apply (docs/research/power-limits.md), so the timer below
+# re-runs `profile guard` every 5 minutes. It is a no-op when the limits
+# already match the stored mode: no ryzenadj write, no nvidia-smi call.
+
+[Unit]
+Description=Omenctl (stored power mode)
+Documentation=https://github.com/ismail-bahloul/omenctl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/omenctl profile guard
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
