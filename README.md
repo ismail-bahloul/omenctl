@@ -40,12 +40,15 @@ power profiles and monitoring are portable to other AMD OMEN boards.
 ```sh
 yay -S omenctl          # stable, from the latest tag
 sudo omenctl probe      # what this board supports (fan needs board 88D2)
-sudo systemctl enable --now omenctl
+sudo systemctl enable --now omenctl omenctl-profile.service \
+    omenctl-profile.timer omenctl-watch.service
 ```
 
-The package installs to `/usr` and does **not** enable the fan daemon for
-you: probe first, then enable. `omenctl-git` follows `main` instead, for
-testing unreleased commits.
+The package installs to `/usr` and does **not** enable anything for you:
+probe first, then enable — the fan daemon, plus the profile units that
+re-apply the stored mode at boot / on firmware drift / every 5 minutes (the
+watcher skips itself on boards without a `platform_profile` node).
+`omenctl-git` follows `main` instead, for testing unreleased commits.
 
 If you previously installed manually with `sudo ./install.sh`, remove that
 install first, or its `/etc/systemd/system/omenctl.service` will shadow the
@@ -68,8 +71,9 @@ This installs (under `PREFIX`, `/usr/local` by default):
 - `$PREFIX/bin/omenctl`
 - `$PREFIX/bin/omenctl-run.sh`
 - `$PREFIX/bin/omenctl-tui` (the launcher behind the menu entry)
-- the `omenctl.service` unit (`/etc/systemd/system/` for a `/usr/local`
-  install, `$PREFIX/lib/systemd/system/` otherwise)
+- the units — `omenctl.service`, `omenctl-profile.service`,
+  `omenctl-profile.timer`, `omenctl-watch.service` (`/etc/systemd/system/`
+  for a `/usr/local` install, `$PREFIX/lib/systemd/system/` otherwise)
 - `$PREFIX/share/applications/omenctl.desktop` and the `omenctl` icon
 
 and enables/starts the fan daemon. The fans move from the EC's own curve to the
@@ -84,9 +88,10 @@ On a board that is not fan-verified, the installer leaves the fan daemon
 disabled and the power/probe commands usable; run `sudo omenctl probe` to see
 what this board supports.
 
-The power-profile units (`omenctl-profile.service`, `omenctl-profile.timer`,
-`omenctl-watch.service`) are shipped by the accompanying dotfiles; this repo
-provides the governor binary and the fan daemon unit they call.
+The power-profile units ship with the repo/package and are enabled by
+`install.sh` (they re-apply the stored mode when the firmware clobbers the
+SMU limits — the mode file alone does not survive a reboot's POST values).
+On a packaged install, enable them as shown under Arch Linux above.
 
 ## Usage
 
@@ -234,8 +239,15 @@ logon, on every AC/battery switch (Kernel-Power 105), after resume
 (Power-Troubleshooter 1) and every 5 minutes, because the firmware puts its own
 limits back. When the limits already match the stored mode, `guard` does
 nothing: no ryzenadj write, and no `nvidia-smi` call to wake the dGPU.
-`-NoProfileGuard` skips the task. To remove it:
+`-NoProfileGuard` skips the task. To remove it alone:
 `Unregister-ScheduledTask omenctl-profile`.
+
+To remove omenctl entirely (daemon stop with the `255` release, both tasks,
+the PATH entry, the install directory and `%ProgramData%\omenctl`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File uninstall_win.ps1   # -KeepData keeps the state
+```
 
 The Windows Python has no `curses`, so the installer adds `windows-curses`
 for `tui` and `curve`: with pip when the interpreter has it, otherwise (the
