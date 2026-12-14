@@ -7,7 +7,7 @@ RTX 3070). It replaces nbfc and the old power scripts, and keeps fan curves,
 power modes and live status in one place.
 
 Fan control is verified on board `88D2` only. Power modes and monitoring
-should also work on other AMD OMEN boards — run `probe` and it will tell you
+should also work on other AMD OMEN boards. Run `probe` and it will tell you
 exactly what your machine supports.
 
 > One warning first. Fan control writes registers in the embedded controller,
@@ -17,7 +17,7 @@ exactly what your machine supports.
 >
 > Stopping omenctl always hands the fans back to the embedded controller by
 > writing 255. If reads from the controller fail, both fans go to 100 %.
-> No warranty — use it at your own risk.
+> No warranty. Use it at your own risk.
 
 ## Install
 
@@ -69,10 +69,10 @@ sudo omenctl doctor                          # a read-only health check
 
 Your choice is saved and survives reboots and sleep.
 
-- `auto` — follows the power source
-- `quiet` — auto, with CPU boost off
-- `eco` — the battery profile, even on AC
-- `perf` — everything unlocked, on the dedicated perf fan curve
+- `auto`: follows the power source
+- `quiet`: auto, with CPU boost off
+- `eco`: the battery profile, even on AC
+- `perf`: everything unlocked, on the dedicated perf fan curve
 
 ## Fans and curves
 
@@ -80,7 +80,7 @@ Run `sudo omenctl curve cpu` (or press `c` in the TUI) to edit a curve. It's
 saved to `/etc/omenctl/fans.json` and the daemon picks it up within a second.
 Arrow keys move, `1`/`2` picks the fan, `s` saves, `q` quits. Press `p` to
 switch between the default curve and the perf curve, `r` resets the one on
-screen. An invalid file is simply ignored — the previous curve stays.
+screen. An invalid file is simply ignored. The previous curve stays.
 
 The default curve serves every mode except `perf`. The perf curve uses the
 same temperature steps with higher duties from about 65 °C up, and in `perf`
@@ -91,7 +91,7 @@ config files without a perf section still load fine.
 
 ## Safety
 
-- Every stop — clean, crash or watchdog kill — writes 255, so the embedded
+- Every stop (clean, crash or watchdog kill) writes 255, so the embedded
   controller takes the fans back.
 - Repeated failed reads put both fans at 100 %.
 - At 100 °C both fans go to 100 %, manual speeds included.
@@ -104,7 +104,7 @@ own curve.
 ## Windows
 
 The same tool also runs on Windows, where it needs an administrator shell.
-Stop OmenMon first — it writes the same controller registers, and two writers
+Stop OmenMon first: it writes the same controller registers, and two writers
 fighting over the fans helps nobody.
 
 ```powershell
@@ -119,7 +119,7 @@ limits. To remove everything, run `uninstall-win.ps1` from an elevated
 shell.
 
 One caveat: the driver it uses is blocked while Windows Memory Integrity
-(HVCI) is on — the same condition OmenMon needs. If anything ever looks
+(HVCI) is on. The same condition OmenMon needs. If anything ever looks
 stuck, `python omenctl.py reset --raw` releases the fans.
 
 ## Tests and background notes
@@ -129,11 +129,11 @@ make test
 ```
 
 The tests simulate the controller failure paths, the layout and the profile
-logic — no hardware and no root needed.
+logic: no hardware and no root needed.
 
-The measurements behind all of this — the controller map, the fan latch, the
-power limits, the battery registers and the safety contract — live in
-[`docs/research/`](docs/research/README.md).
+The measurements behind all of this live in
+[`docs/research/`](docs/research/README.md): the controller map, the fan
+latch, the power limits, the battery registers and the safety contract.
 
 ## License
 

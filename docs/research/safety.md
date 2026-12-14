@@ -31,7 +31,7 @@ ExecStopPost=/usr/bin/python3 /usr/local/bin/omenctl reset --raw
 ```
 
 (Shown for the default `/usr/local` install; a packaged `/usr` install
-substitutes its `PREFIX` in these paths — `install.sh` does it.)
+substitutes its `PREFIX` in these paths. `install.sh` does that.)
 
 - **The wrapper** (`omenctl-run.sh`) outlives the daemon. It starts
   `omenctl run`, waits, then writes `255` no matter what happened. It also loads
@@ -79,7 +79,7 @@ Writing `255` at the wrong offset can be harmless… or freeze the fans.
 
 So `omenctl` refuses the fan commands (`fan`, `curve`, `tui`, `status`,
 `start` / `stop`, `enable` / `disable`, `restart`, `reset`) when the DMI is not
-a verified board — except `reset --raw`, which must always be able to release
+a verified board, except `reset --raw`, which must always be able to release
 the latch. `profile`, `boost`, `watch`, `doctor` and `probe` do not touch the fan
 map, so they remain available.
 

@@ -231,7 +231,7 @@ def active_thr(fan, mode):
 
 def coupled_demands(demands, mode):
     """Fan duties after coupling. The OMEN 15's main heatpipes are shared by
-    the CPU and the GPU, so in perf — where the noise is accepted — every fan
+    the CPU and the GPU, so in perf (where the noise is accepted) every fan
     runs at the highest duty either curve asks for: the cooler fan's radiator
     then helps the hot die through the shared pipes. Coupling is on duties,
     not raw temperatures: each curve already encodes its own die's thresholds
@@ -1839,7 +1839,7 @@ def tui_main(stdscr, args):
             put(yy, tx + knob, "●" if live else "○", fill)
             put(yy, tx + knob + 1, "─" * (tw - knob - 1), attr("90"))
             buttons.append((yy, tx, tx + tw, ("track", i, tx, tw)))
-            put(yy, tx + tw + 2, "%3d%%" % value if known else "   —",
+            put(yy, tx + tw + 2, "%3d%%" % value if known else "   -",
                 attr("1") if owned else attr("90"))
             rpm = d["rpms"][ri]
             if tx + tw + 16 < width:             # a tiny window keeps the percentage

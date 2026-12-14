@@ -17,11 +17,11 @@ frequencies are kHz.
 
 | Profile | STAPM | PPT fast | PPT slow | PPT APU | Tctl | Max freq | dGPU |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `ac` | 28 W | 36 W | 28 W | 22 W | 85 °C | 4.47 GHz | 500–1800 MHz |
-| `perf` | 54 W | 65 W | 54 W | 42 W | 90 °C | 4.47 GHz | 500–2100 MHz |
-| `battery` | 15 W | 18 W | 15 W | 15 W | 65 °C | 2.4 GHz | 0–400 MHz |
+| `ac` | 28 W | 36 W | 28 W | 22 W | 85 °C | 4.47 GHz | 500-1800 MHz |
+| `perf` | 54 W | 65 W | 54 W | 42 W | 90 °C | 4.47 GHz | 500-2100 MHz |
+| `battery` | 15 W | 18 W | 15 W | 15 W | 65 °C | 2.4 GHz | 0-400 MHz |
 | `quiet` | `ac` or `battery` envelope | | | | | CPU boost off (3.2 GHz cap) | same |
-| `eco` | `battery` envelope, even on AC | | | | | 2.4 GHz | 0–400 MHz |
+| `eco` | `battery` envelope, even on AC | | | | | 2.4 GHz | 0-400 MHz |
 
 `auto` follows the power source: `ac` on AC, `battery` on battery. `quiet` uses
 the same envelope as `auto` but disables CPU boost. `eco` keeps the battery
@@ -32,7 +32,7 @@ envelope even when plugged in. The chosen mode is stored in
 thresholds as the default curve, duties raised from ~65 °C), so in a sustained
 54 W load the fans are already well up before the 90 °C Tctl is reached; the
 other modes keep the default curve. The watcher above still only owns the SMU
-limits — the daemon just reads the stored mode each tick to pick its curve.
+limits. The daemon just reads the stored mode each tick to pick its curve.
 
 In `perf` the two fans are coupled as well: the OMEN 15's main heatpipes are
 shared between the CPU and GPU, so both fans run at the higher of the two
@@ -61,7 +61,7 @@ The limits hold, except in two measured cases:
 1. **Something writes `platform_profile`.** The EC re-applies its own limits
    within a second. `omenctl watch` watches the attribute with `inotify` and
    re-applies the stored mode as soon as it changes.
-2. **Drift with nothing written.** Seen 1–2 minutes after an apply, and after
+2. **Drift with nothing written.** Seen 1-2 minutes after an apply, and after
    an S3 resume. Invisible to `inotify`, so the limits are polled every second.
    The profile is only re-applied when the values actually moved.
 

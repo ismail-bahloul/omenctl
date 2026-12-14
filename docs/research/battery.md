@@ -19,7 +19,7 @@ cannot see the cap.
 | `0x74` | `BADV` | 11550 | design voltage, mV |
 
 At 11.55 V that is **70.92 Wh** design and **63.42 Wh** full after a complete
-cycle — the pack is a 70.9 Wh unit, and the OS only sees the second number.
+cycle. The pack is a 70.9 Wh unit, and the OS only sees the second number.
 
 Why? The firmware copies `BFCC` into **both** fields:
 

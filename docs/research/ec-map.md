@@ -164,7 +164,7 @@ There is no general rule. I wrote a value and watched the register:
 
 | Register | Behaviour |
 |---|---|
-| `MBDC` `0xA6` | **writable and held** — and it does something (stops charging) |
+| `MBDC` `0xA6` | **writable and held**, and it does something (stops charging) |
 | `OCPS` `0xBB` | **writable and held** (≥ 10 s), but writing does not move `OCPC` (tested 1, 3, 7); effect not otherwise established |
 | `SHEN` `0xC5.7` | the value reads back, then the EC reverts it in ~150 ms |
 | `OCPC` `0xBA` | the value reads back, then the EC reverts it in ~100 ms |
@@ -190,7 +190,7 @@ This is the most important measurement for a daemon that owns the fans.
 | Writer stop | Setpoint bytes | What the EC does |
 |---|---|---|
 | `nbfc` clean stop (writes `255`) | `255/255` | **takes over**: readbacks move on their own (39→50, 21→47 %) while the setpoint stays `255`; fans 2264→2894 / 1216→2610 rpm, held as `Tctl` falls to 65 °C |
-| `kill -9` (no reset) | frozen at `35/16` | **holds forever**: 80 s idle + 15 s of 16-thread load to `Tctl` 79 °C, setpoint and readbacks never move — no EC rescue, even hot |
+| `kill -9` (no reset) | frozen at `35/16` | **holds forever**: 80 s idle + 15 s of 16-thread load to `Tctl` 79 °C, setpoint and readbacks never move: no EC rescue, even hot |
 
 So:
 
@@ -215,7 +215,7 @@ After the 2026-11-29 correction, little is left:
 |---|---|
 | `0x53` | `15` in every sample; unmoved by load, fans or AC state |
 | `0x51`, `0x55` | stable at `0` |
-| `0x40`–`0x47` | constant under load — **not** temperatures |
+| `0x40` to `0x47` | constant under load, **not** temperatures |
 | `0x90`, `0xD4`, `0xD8` | stable under every condition tested |
 
 `0xBA` / `0xBB` may be `CLOW` / `CMAX` (a minimum and maximum power state),
@@ -225,12 +225,12 @@ open.
 
 ## The EC's DMI table
 
-`0x77`–`0x81` holds the ASCII string `333-2C-2E-A`. Read in 2-byte windows
+`0x77`-`0x81` holds the ASCII string `333-2C-2E-A`. Read in 2-byte windows
 backwards, it reassembles into `KBC1126`, `NPCE985` and `ITE IT5570`: EC part
 numbers, not telemetry. That is why this area looks "volatile": it is static
 text sampled at the wrong offset.
 
-`0x83`–`0x88` is not the rest of that table: it is the battery block (current,
+`0x83`-`0x88` is not the rest of that table: it is the battery block (current,
 remaining charge, voltage). The 2026-11-29 correction moved the boundary: the
 string ends at `0x81`.
 
@@ -241,8 +241,8 @@ open implementation of this EC. Its table comes from board `08A14`. I treated
 its labels as hypotheses and checked them live on `88D2`:
 
 - `0x62` / `0x63` = `OMCC` / `XFCD`, two bytes and not one word;
-- `0x83`–`0x88` = the battery block, `0x87:0x88` = 12.738 V exactly;
-- `0xB7` = `GPTM`, a GPU temperature within 1–2 °C of `nvidia-smi`;
+- `0x83`-`0x88` = the battery block, `0x87:0x88` = 12.738 V exactly;
+- `0xB7` = `GPTM`, a GPU temperature within 1-2 °C of `nvidia-smi`;
 - `0x2C` / `0x2D` in percent and `0x34` / `0x35` in krpm, with `255` as the
   release value on the form the writer owns.
 

@@ -18,7 +18,7 @@ the voltage that goes with it. Measured under load:
 
 The efficiency knee is around **1000 MHz**. It is not monotone: at the low end
 you pay static power, at the high end you pay voltage. The 1800 MHz cap is not
-the limiting factor; the 80 W vBIOS decides the real clock, around 1440–1560 MHz
+the limiting factor; the 80 W vBIOS decides the real clock, around 1440-1560 MHz
 depending on the load. So for quiet or thermally constrained work, locking near
 1000 MHz is the right point.
 
@@ -28,7 +28,7 @@ power.
 `--lock-memory-clocks` is accepted too. However:
 
 - `nvidia-smi -pl` → *"Changing power management limit is not supported for
-  GPU"*. A 1–100 W range is advertised, but it is not enforced.
+  GPU"*. A 1-100 W range is advertised, but it is not enforced.
 - Curve offsets (`GPUGraphicsClockOffset…`) exist for reading, but writes are
   refused: no Coolbits, Wayland session.
 - Voltage and the V/F curve are not exposed. This is an **underclock**, not an
@@ -37,7 +37,7 @@ power.
 ## D3cold with the driver loaded
 
 The card **can** sleep in `D3cold` on the normal boot, with the NVIDIA driver
-loaded and a full Plasma session — no VFIO, no second kernel.
+loaded and a full Plasma session: no VFIO, no second kernel.
 
 ```
 0000:01:00.0  power_state=D3cold  runtime_status=suspended  control=auto
@@ -54,11 +54,11 @@ carries `_PR3 → PowerResource (PG00)`, and `PG00._OFF` cuts the rail (`SGPC(0)
 | whole-system draw in `D3cold` | **17.05 W** |
 | whole-system draw, dGPU pinned in `D0` | **24.63 W** |
 | **delta** (CPU load corrected) | **≈ 7 W** |
-| card's own `D0` estimate (NVML) | 10.0 W — overcounted |
+| card's own `D0` estimate (NVML) | 10.0 W (overcounted) |
 | delta measured on the `vfio-pci` boot | −6.7 W (agrees) |
 | first `nvidia-smi` from `D3cold` | 1.75 s |
 | the next one | 0.018 s |
-| back to `D3cold` after the last client | 14–20 s |
+| back to `D3cold` after the last client | 14-20 s |
 | `D3cold` after login (2 of 3 boots) | 20 s |
 
 The gain is real but modest: about 1 h of idle battery life. Not a revolution.
@@ -79,7 +79,7 @@ The four cases actually observed:
    `MediaPlayer`). Fixed with `QT_FFMPEG_*_HW_DEVICE_TYPES=vaapi`.
 3. **The greeter leaving `power/control=on`.** Fixed by reloading the modules
    after login, or by a re-login.
-4. **`kwin_wayland` taking a G+C context** (11 MiB, P5) and keeping it — after a
+4. **`kwin_wayland` taking a G+C context** (11 MiB, P5) and keeping it. After a
    third-party tool (`lact`) probed the card, or on one boot in three where the
    compositor owns both GPUs. Only a re-login gives the card back.
 

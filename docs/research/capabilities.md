@@ -1,4 +1,4 @@
-# What this machine can do — short version
+# What this machine can do: short version
 
 A user-facing summary of everything measured on my `15-en1xxx` (`88D2`, Ryzen 7
 5800H, RTX 3070 Mobile). Details and evidence are in the other pages.
@@ -13,12 +13,12 @@ Legend: ✅ works · 🟡 partial or read-only · 🔴 refused.
 | More CPU performance | `ryzenadj` (STAPM / PPT / TDC / EDC) | ✅ (no undervolt) |
 | Save battery | `eco` / `battery` profile, dGPU clock lock | ✅ |
 | Power the dGPU down | RTD3 / `D3cold` | ✅ (not deterministic) |
-| Undervolt the CPU | — | 🔴 SMU refusal |
-| Undervolt the dGPU | — | 🔴 not exposed (vBIOS) |
+| Undervolt the CPU | none | 🔴 SMU refusal |
+| Undervolt the dGPU | none | 🔴 not exposed (vBIOS) |
 | Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | ✅ |
-| Change keyboard RGB | — | 🔴 |
+| Change keyboard RGB | none | 🔴 |
 | Cap battery charging | BIOS: *Adaptive Battery Extender* (read-only from the OS) | 🟡 / 🔴 |
-| Modify or flash the BIOS | — | 🔴 |
+| Modify or flash the BIOS | none | 🔴 |
 
 ## CPU and SMU
 
@@ -38,7 +38,7 @@ See [`power-limits.md`](power-limits.md).
 | What I can do | State | Detail |
 |---|---|---|
 | Reach any EC byte | ✅ | `ec_sys`, `hp-wmi`, and an ACPI bridge |
-| Write EC registers | 🟡 | measured **per register**: some hold, some revert in ~100–150 ms, some never take |
+| Write EC registers | 🟡 | measured **per register**: some hold, some revert in ~100-150 ms, some never take |
 | Map the EC | ✅ | 18 offsets out of 256 move; most are named, `0x59` remains an unidentified temperature channel |
 | Read fan speed | ✅ | 4 independent paths, cross-checked at the RPM level |
 | Control the fans | ✅ | `omenctl` (EC setpoints + tuned curve) |
@@ -56,7 +56,7 @@ See [`ec-map.md`](ec-map.md).
 
 | What I can do | State | Detail |
 |---|---|---|
-| Read the real capacity | ✅ | EC `BADC` 70.9 Wh vs `BFCC` ≈ 58–63 Wh; the OS only sees `BFCC` |
+| Read the real capacity | ✅ | EC `BADC` 70.9 Wh vs `BFCC` ≈ 58-63 Wh; the OS only sees `BFCC` |
 | Read the BIOS charge option | ✅ | *Adaptive Battery Extender* = `SHEN` (`0xC5` bit 7) |
 | Change that option | 🔴 | EC-owned, re-asserted in under a second |
 | Stop charging (`MBDC`) | 🟡 | reversible, but **not a held cap** (no plateau) |
@@ -74,7 +74,7 @@ See [`battery.md`](battery.md).
 | Lock the memory clock | ✅ | `nvidia-smi --lock-memory-clocks` |
 | Power limit | 🔴 | vBIOS refusal (greyed out on Windows too) |
 | Curve offsets | 🟡 | refused on Linux; memory works on Windows, core has no effect |
-| Voltage / V/F curve | 🔴 | not exposed — this is an *underclock*, not an *undervolt* |
+| Voltage / V/F curve | 🔴 | not exposed. This is an *underclock*, not an *undervolt* |
 
 See [`dgpu.md`](dgpu.md).
 
