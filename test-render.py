@@ -138,10 +138,12 @@ def code_test():
 
 
 def curve_test():
-    """Curve validation and the save/load round-trip."""
+    """Curve validation, the save/load round-trip, and the perf curves."""
+    import json
     import tempfile
     old_file = oc.CURVE_FILE
     old_thr = [list(f["thr"]) for f in oc.FANS]
+    old_perf = [[tuple(x) for x in thr] for thr in oc.PERF_THR]
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     oc.CURVE_FILE = path
@@ -150,17 +152,63 @@ def curve_test():
         assert "up must increase" in oc.curve_error([(50, 0, 12), (50, 49, 16)])
         assert "duty must not decrease" in oc.curve_error([(50, 0, 12), (60, 49, 10)])
         assert oc.save_curve_file() is None
+        with open(path) as f:
+            saved = json.load(f)
+        assert saved["version"] == 2 and "perf" in saved, saved
         oc.FANS[0]["thr"] = [(40, 0, 10)]
         oc.FANS[1]["thr"] = [(40, 0, 10)]
         assert oc.load_curve_file()
         assert len(oc.FANS[0]["thr"]) == len(old_thr[0])
         assert len(oc.FANS[1]["thr"]) == len(old_thr[1])
+
+        # the perf preset: valid, same thresholds, steeper from 65 C, and the
+        # curve active_thr picks in perf mode (83 C: 70 % vs the default 40 %)
+        for thr in oc.PERF_DEFAULT_THR:
+            assert oc.curve_error(thr) is None
+        for fan in (0, 1):
+            for (up, down, duty), (pup, pdown, pduty) in zip(
+                    oc.DEFAULT_THR[fan], oc.PERF_DEFAULT_THR[fan]):
+                assert (pup, pdown) == (up, down)
+                assert pduty >= duty and (pduty > duty or up < 65 or up == 100)
+        assert oc.curve_duty_at(oc.active_thr(0, "perf"), 83) == 70
+        assert oc.curve_duty_at(oc.active_thr(0, "auto"), 83) == 40
+
+        # perf coupling: both fans at the highest demand; other modes untouched
+        demands = [42, 18]
+        assert oc.coupled_demands(demands, "perf") == [42, 42]
+        assert oc.coupled_demands([18, 65], "perf") == [65, 65]
+        assert oc.coupled_demands(demands, "auto") == [42, 18] and demands == [42, 18]
+        assert oc.coupled_demands([], "perf") == []
+
+        # a custom perf curve round-trips through save/load
+        oc.PERF_THR[0] = [(40, 0, 10)]
+        assert oc.save_curve_file() is None
+        oc.PERF_THR[0] = [(50, 0, 99)]
+        assert oc.load_curve_file()
+        assert oc.PERF_THR[0] == [(40, 0, 10)], oc.PERF_THR[0]
+
+        # a v1 file (no perf section) loads and restores the embedded preset
+        with open(path, "w") as f:
+            json.dump({"version": 1, "cpu": old_thr[0], "gpu": old_thr[1]}, f)
+        assert oc.load_curve_file()
+        assert [tuple(t) for t in oc.FANS[0]["thr"]] == [tuple(t) for t in old_thr[0]]
+        assert oc.PERF_THR == oc.PERF_DEFAULT_THR
+
+        # an invalid perf section rejects the file, active curves untouched
+        oc.PERF_THR[0] = [(40, 0, 33)]
+        with open(path, "w") as f:
+            json.dump({"version": 2, "cpu": old_thr[0], "gpu": old_thr[1],
+                       "perf": {"cpu": [[50, 0, 12], [60, 49, 10]],
+                                "gpu": old_perf[1]}}, f)
+        assert not oc.load_curve_file()
+        assert oc.PERF_THR[0] == [(40, 0, 33)]
     finally:
         oc.CURVE_FILE = old_file
         for i, thr in enumerate(old_thr):
             oc.FANS[i]["thr"] = thr
+        oc.PERF_THR[:] = old_perf
         os.unlink(path)
-    print("PASS  curve validation and save/load")
+    print("PASS  curve validation, save/load, perf preset + v1/v2 files")
 
 
 def graph_test():
@@ -300,6 +348,7 @@ def editor_test():
     import curses
     import tempfile
     old_file, old_thr = oc.CURVE_FILE, [list(f["thr"]) for f in oc.FANS]
+    old_perf = [[tuple(x) for x in thr] for thr in oc.PERF_THR]
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
     os.unlink(path)
@@ -345,6 +394,26 @@ def editor_test():
         assert e.fan == 1 and e.row == 0
         assert e.handle(ord("Q"))
 
+        # p toggles between the default and perf curves; edits + save persist
+        e = oc.CurveEditor(0)
+        assert not e.perf and e.editing_thr() is oc.FANS[0]["thr"]
+        e.handle(ord("p"))
+        assert e.perf and not e.dirty and e.editing_thr() is oc.PERF_THR[0]
+        e.col = 2
+        e.handle(curses.KEY_RIGHT)
+        assert oc.PERF_THR[0][0][2] == 13 and e.dirty
+        e.handle(ord("r"))
+        assert oc.PERF_THR[0] == list(oc.PERF_DEFAULT_THR[0]), "r resets the perf curve"
+        e.col = 2
+        e.handle(curses.KEY_RIGHT)
+        e.handle(ord("s"))
+        assert e.handle(ord("Q"))
+        e = oc.CurveEditor(0)
+        e.handle(ord("p"))
+        assert e.editing_thr()[0][2] == 13, "a saved perf edit comes back"
+        e.handle(ord("p"))
+        assert not e.perf
+
         # the mouse follows the frame's hit boxes
         e = oc.CurveEditor(0)
         e.buttons = [(0, 18, 25, ("fan", 1)), (5, 26, 32, ("cell", 1, 2))]
@@ -375,6 +444,7 @@ def editor_test():
         oc.CURVE_FILE = old_file
         for i, thr in enumerate(old_thr):
             oc.FANS[i]["thr"] = thr
+        oc.PERF_THR[:] = old_perf
         if os.path.exists(path):
             os.unlink(path)
     print("PASS  curve view (bounds, leaving, save, reset, mouse, layout)")

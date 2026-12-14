@@ -22,6 +22,8 @@ oc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oc)
 oc.LOCK = tempfile.mktemp()
 oc.FAN_OVERRIDE = tempfile.mktemp()
+oc.MODE_FILE = tempfile.mktemp()   # the daemon picks its curve by stored mode
+open(oc.MODE_FILE, "w").write("auto\n")
 oc.sd_notify = lambda msg: None
 time.sleep = lambda s: None
 
@@ -130,6 +132,26 @@ def main():
                     w == [(CPU, 28), (GPU, 16)], str(w)))
     ok.append(check("clean stop: rc=0 and the reset writes 255 to both",
                     rc == 0 and r == [(CPU, 255), (GPU, 255)], str(r)))
+    # ---- mode-dependent curves ----------------------------------------------
+    def switch_script(n):
+        if n == 3:
+            open(oc.MODE_FILE, "w").write("perf\n")
+        return ("ok", 75, 60)
+    rc, w, r, out = run(switch_script, 6)
+    open(oc.MODE_FILE, "w").write("auto\n")
+    ok.append(check("auto->perf mid-run: perf curve + coupled fans (75/60 C: 28/16 -> 42/42 %)",
+                    w == [(CPU, 28), (GPU, 16), (CPU, 42), (GPU, 42)]
+                    and "perf fan curve active (mode perf)" in out, str(w)))
+    open(oc.MODE_FILE, "w").write("perf\n")
+    rc, w, r, out = run(lambda n: ("ok", 60, 85), 4)
+    open(oc.MODE_FILE, "w").write("auto\n")
+    ok.append(check("perf, GPU hot (60/85 C): both fans at the GPU demand (65 %)",
+                    w == [(CPU, 65), (GPU, 65)], str(w)))
+    open(oc.MODE_FILE, "w").write("perf\n")
+    rc, w, r, out = run_manual({"cpu": 20}, lambda n: ("ok", 85, 60), 4)
+    open(oc.MODE_FILE, "w").write("auto\n")
+    ok.append(check("perf coupling: a manual speed still wins for its own fan (CPU 20 %, GPU 70 %)",
+                    (CPU, 20) in w and (GPU, 70) in w and (CPU, 70) not in w, str(w)))
     # ---- manual fan speeds --------------------------------------------------
     rc, w, r, out = run_manual({"cpu": 30}, lambda n: ("ok", 60, 60), 4)
     ok.append(check("manual CPU 30 % below the curve (16 %): applied, GPU stays on the curve",

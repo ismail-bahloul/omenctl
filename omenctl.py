@@ -201,6 +201,47 @@ FANS = [
 # editor's `r` restores one of these.
 DEFAULT_THR = [[tuple(x) for x in f["thr"]] for f in FANS]
 
+# The perf-mode curves. Same up/down hysteresis thresholds as the defaults,
+# duties shifted up from ~65 C on: perf raises the SMU limits to a 54 W
+# sustained / 90 C Tctl envelope (PROFILES below), which the default curve
+# only out-cools after the thermal limit is already reached (at 87 C it asks
+# for just 50 %). These ask for 70 % at 83 C and 85 % at 87 C on the CPU fan,
+# so in a sustained load the fans are already well up before Tctl is reached. Only
+# `perf` uses them; auto/quiet/eco keep the defaults above. A fans.json
+# "perf" section overrides this preset (see load_curve_file).
+PERF_DEFAULT_THR = [
+    [(50, 0, 12), (60, 49, 18), (65, 58, 25), (69, 63, 32), (74, 67, 42),
+     (79, 71, 55), (83, 76, 70), (87, 80, 85), (91, 85, 95), (94, 89, 100),
+     (100, 92, 100)],
+    [(50, 0, 12), (60, 49, 18), (65, 58, 28), (69, 63, 35), (74, 67, 42),
+     (79, 71, 55), (83, 76, 65), (87, 80, 80), (91, 85, 92), (94, 89, 100),
+     (100, 92, 100)],
+]
+
+# The perf curves in force: the preset, unless fans.json carries a "perf"
+# section. Mutable so a reload (or the curve editor) can replace it in place.
+PERF_THR = [[tuple(x) for x in thr] for thr in PERF_DEFAULT_THR]
+
+
+def active_thr(fan, mode):
+    """The curve `fan` (index into FANS) follows in `mode`: the perf curve in
+    perf mode, the default curve otherwise."""
+    return PERF_THR[fan] if mode == "perf" else FANS[fan]["thr"]
+
+
+def coupled_demands(demands, mode):
+    """Fan duties after coupling. The OMEN 15's main heatpipes are shared by
+    the CPU and the GPU, so in perf — where the noise is accepted — every fan
+    runs at the highest duty either curve asks for: the cooler fan's radiator
+    then helps the hot die through the shared pipes. Coupling is on duties,
+    not raw temperatures: each curve already encodes its own die's thresholds
+    (and the GPU sensor's offset). Other modes keep the fans independent,
+    which is what quiet/eco are for. Pure; the daemon applies manual speeds
+    and the critical-temperature fail-safe after this."""
+    if mode == "perf" and demands:
+        return [max(demands)] * len(demands)
+    return list(demands)
+
 
 def overrides_read():
     """Manual fan speeds as {SET_CPU|SET_GPU: percent}; absent = follow the curve.
@@ -348,38 +389,70 @@ def curve_error(thr):
 
 
 def curve_data():
-    return {"version": 1,
+    return {"version": 2,
             "cpu": [list(x) for x in FANS[0]["thr"]],
-            "gpu": [list(x) for x in FANS[1]["thr"]]}
+            "gpu": [list(x) for x in FANS[1]["thr"]],
+            "perf": {"cpu": [list(x) for x in PERF_THR[0]],
+                     "gpu": [list(x) for x in PERF_THR[1]]}}
+
+
+def _parse_thr(rows):
+    """One curve from JSON rows, or None when it is not a valid curve."""
+    try:
+        thr = [(int(a), int(b), int(c)) for a, b, c in rows]
+    except (TypeError, ValueError):
+        return None
+    return None if curve_error(thr) else thr
 
 
 def load_curve_file():
-    """Apply /etc/omenctl/fans.json to FANS. False on missing/invalid."""
+    """Apply /etc/omenctl/fans.json to FANS and PERF_THR.
+
+    v1 files (top-level cpu/gpu only) still load: they become the default
+    curves and the embedded perf preset stands. A v2 "perf" section replaces
+    the preset. False on missing/invalid, leaving the curves in force alone.
+    """
     try:
         with open(CURVE_FILE) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return False
+    if not isinstance(data, dict) or data.get("version", 1) not in (1, 2):
+        return False
     try:
         curves = []
         for key in ("cpu", "gpu"):
-            thr = [(int(a), int(b), int(c)) for a, b, c in data[key]]
-            if curve_error(thr):
+            thr = _parse_thr(data[key])
+            if thr is None:
                 return False
             curves.append(thr)
-    except (KeyError, TypeError, ValueError):
+        perf = [[tuple(x) for x in thr] for thr in PERF_DEFAULT_THR]
+        if "perf" in data:
+            perf = []
+            for key in ("cpu", "gpu"):
+                thr = _parse_thr(data["perf"][key])
+                if thr is None:
+                    return False
+                perf.append(thr)
+    except (KeyError, TypeError):
         return False
     for i, thr in enumerate(curves):
         FANS[i]["thr"] = thr
+    PERF_THR[:] = perf
     return True
 
 
 def save_curve_file():
-    """Validate both curves and replace the file atomically. None on success."""
+    """Validate both curves (default and perf) and replace the file
+    atomically. None on success."""
     for key, fan in zip(("cpu", "gpu"), FANS):
         err = curve_error(fan["thr"])
         if err:
             return "%s: %s" % (key, err)
+    for key, thr in zip(("cpu", "gpu"), PERF_THR):
+        err = curve_error(thr)
+        if err:
+            return "perf %s: %s" % (key, err)
     try:
         directory = os.path.dirname(CURVE_FILE)
         if directory:
@@ -2055,15 +2128,21 @@ class CurveEditor:
     def __init__(self, fan=0):
         for i, f in enumerate(FANS):         # what the file says, not a discarded edit
             f["thr"] = [tuple(x) for x in DEFAULT_THR[i]]
+        PERF_THR[:] = [[tuple(x) for x in thr] for thr in PERF_DEFAULT_THR]
         load_curve_file()
         self.fan, self.row, self.col = fan, 0, 0
+        self.perf = False                    # editing the perf curve (key p)?
         self.dirty = self.confirm_quit = False
         self.msg = ""
         self.buttons = []                    # (y, x0, x1, action) of the frame on screen
         self.chart_cache = (None, None)
 
+    def editing_thr(self):
+        """The curve on screen: the perf one while `perf`, else the default."""
+        return PERF_THR[self.fan] if self.perf else FANS[self.fan]["thr"]
+
     def bump(self, delta):
-        thr = FANS[self.fan]["thr"]
+        thr = self.editing_thr()
         if not thr:
             return
         value = list(thr[self.row])
@@ -2079,6 +2158,10 @@ class CurveEditor:
     def select_fan(self, fan):
         self.fan, self.row, self.col = fan, 0, 0
 
+    def toggle_perf(self):
+        self.perf = not self.perf
+        self.row = self.col = 0
+
     def click(self, mx, my, bstate):
         """A mouse event: wheel over a cell is +-1, a click selects a cell or a fan."""
         import curses
@@ -2089,6 +2172,8 @@ class CurveEditor:
                 continue
             if action[0] == "fan" and bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
                 self.select_fan(action[1])
+            elif action[0] == "perf" and bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                self.toggle_perf()
             elif action[0] == "cell":
                 if bstate & (up | down):
                     self.row, self.col = action[1], action[2]
@@ -2104,7 +2189,7 @@ class CurveEditor:
             return False
         confirming, self.confirm_quit = self.confirm_quit, False
         self.msg = ""
-        thr = FANS[self.fan]["thr"]
+        thr = self.editing_thr()
         if key in (ord("q"), 27):
             if self.dirty and not confirming:
                 self.msg = "unsaved curve: s save · q again to discard"
@@ -2120,11 +2205,18 @@ class CurveEditor:
             else:
                 self.dirty = False
                 self.msg = "saved; the daemon reloads within 1 s"
+        elif key == ord("p"):
+            self.toggle_perf()
+            self.msg = ("%s curve (s to save)" % ("perf" if self.perf else "default"))
         elif key == ord("r"):
-            FANS[self.fan]["thr"] = [tuple(x) for x in DEFAULT_THR[self.fan]]
+            if self.perf:
+                PERF_THR[self.fan] = [tuple(x) for x in PERF_DEFAULT_THR[self.fan]]
+                self.msg = "reset to the embedded perf curve (s to save)"
+            else:
+                FANS[self.fan]["thr"] = [tuple(x) for x in DEFAULT_THR[self.fan]]
+                self.msg = "reset to the embedded defaults (s to save)"
             self.row = self.col = 0
             self.dirty = True
-            self.msg = "reset to the embedded defaults (s to save)"
         elif key in (ord("1"), ord("2")):
             self.select_fan(key - ord("1"))
         elif key == curses.KEY_UP:
@@ -2156,7 +2248,7 @@ class CurveEditor:
     def draw(self, c, h, w, cpu, gpu):
         import curses
         self.buttons.clear()
-        thr = FANS[self.fan]["thr"]
+        thr = self.editing_thr()
         temp = cpu if self.fan == 0 else gpu
         layout = _curve_layout(h, w, len(thr))
         c.put(0, 1, "Omenctl", c.attr("1"))
@@ -2168,6 +2260,10 @@ class CurveEditor:
             c.put(0, x, label, c.attr("1;" + BLUE) | curses.A_REVERSE if on else c.attr("90"))
             self.buttons.append((0, x, x + len(label), ("fan", i)))
             x += len(label) + 1
+        label = " p perf " if self.perf else " p default "
+        c.put(0, x, label, c.attr("1;" + BLUE) | curses.A_REVERSE if self.perf
+              else c.attr("90"))
+        self.buttons.append((0, x, x + len(label), ("perf",)))
         if self.dirty:
             c.put(0, w - 10, "● unsaved", c.attr(ORANGE))
         self._table(c, thr, temp, layout)
@@ -2178,8 +2274,8 @@ class CurveEditor:
             c.put(h - 2, 2, self.msg[:max(0, w - 3)], c.attr("1"))
         elif err:
             c.put(h - 2, 2, ("invalid: " + err)[:max(0, w - 3)], c.attr("1;" + RED))
-        hint = ("↑↓ step · Tab column · ←→ ±1 · PgUp/PgDn ±5 · 1/2 fan · s save · r reset · q back"
-                if w >= 85 else "↑↓ step · Tab column · ←→ ±1 · s save · q back")
+        hint = ("↑↓ step · Tab column · ←→ ±1 · PgUp/PgDn ±5 · 1/2 fan · p perf/default · s save · r reset · q back"
+                if w >= 85 else "↑↓ step · Tab column · ←→ ±1 · p perf/default · s save · q back")
         c.put(h - 1, 2, hint[:max(0, w - 3)], c.attr("90"))
 
     def _table(self, c, thr, temp, layout):
@@ -2848,6 +2944,14 @@ def write_mode(mode):
         f.write(mode)
 
 
+def peek_mode():
+    """The stored mode, read-only (auto if none/invalid). The fan daemon polls
+    this every tick to pick its curve, so unlike read_mode it must not write
+    the legacy-file migration on every poll."""
+    mode = sysfs(MODE_FILE)
+    return mode if mode in MODES else "auto"
+
+
 def read_mode():
     """The stored mode (auto if none). Migrates the older eco/boost files once."""
     mode = sysfs(MODE_FILE)
@@ -3174,6 +3278,12 @@ def cmd_run(args):
             return 1
     idx = {f["write_reg"]: initial_index(f["thr"], regs[f["write_reg"] - SET_CPU + 2])
            for f in fans}
+    # Hysteresis state per curve set: switching modes mid-load then resumes
+    # each curve where it left off instead of re-deriving it from the duty.
+    perf_idx = {f["write_reg"]: initial_index(
+        active_thr(i, "perf"), regs[f["write_reg"] - SET_CPU + 2])
+        for i, f in enumerate(fans)}
+    cur_mode = None     # mode whose curve is active; logged on every change
     notified = False
     read_fails = write_fails = failsafe_fails = 0
     try:
@@ -3224,23 +3334,40 @@ def cmd_run(args):
         stamp = curve_mtime()
         if stamp != curve_stamp:
             if load_curve_file():
-                for f in fans:
+                for i, f in enumerate(fans):
                     wr = f["write_reg"]
                     idx[wr] = min(idx.get(wr, 0), len(f["thr"]) - 1)
+                    perf_idx[wr] = min(perf_idx.get(wr, 0),
+                                        len(active_thr(i, "perf")) - 1)
                 print("run: curve reloaded from %s" % CURVE_FILE, flush=True)
             else:
                 print("run: ignoring invalid or missing %s (keeping the old curve)"
                       % CURVE_FILE, flush=True)
             curve_stamp = stamp
 
+        mode = peek_mode()          # perf follows the steeper perf curve
+        if mode != cur_mode:
+            cur_mode = mode
+            print("run: %s fan curve active (mode %s)"
+                  % ("perf" if mode == "perf" else "default", mode), flush=True)
+
         critical = cpu >= CRITICAL_TEMP or gpu >= CRITICAL_TEMP
         manual = overrides_read()
-        status = []
-        for f in fans:
+        demands, temps = [], []
+        for i, f in enumerate(fans):
             wr = f["write_reg"]
             temp = fan_temp(f, cpu, gpu)
-            idx[wr] = step(f["thr"], temp, idx[wr])     # keeps the curve state warm
-            target = 100 if critical else f["thr"][idx[wr]][2]
+            temps.append(temp)
+            thr = active_thr(i, mode)
+            state = perf_idx if mode == "perf" else idx
+            state[wr] = step(thr, temp, state[wr])     # keeps the curve state warm
+            demands.append(thr[state[wr]][2])
+        demands = coupled_demands(demands, mode)       # shared heatpipes (perf)
+        status = []
+        for i, f in enumerate(fans):
+            wr = f["write_reg"]
+            temp = temps[i]
+            target = 100 if critical else demands[i]
             tag = ""
             if wr in manual and not critical:
                 target, tag = manual[wr], " manual"
@@ -3607,11 +3734,14 @@ def cmd_doctor(_args):
             with open(CURVE_FILE) as f:
                 data = json.load(f)
             errs = []
-            for key in ("cpu", "gpu"):
-                thr = [(int(a), int(b), int(c)) for a, b, c in data[key]]
+            sections = [(key, data, key) for key in ("cpu", "gpu")]
+            if "perf" in data:
+                sections += [("perf " + key, data["perf"], key) for key in ("cpu", "gpu")]
+            for label, section, key in sections:
+                thr = [(int(a), int(b), int(c)) for a, b, c in section[key]]
                 err = curve_error(thr)
                 if err:
-                    errs.append("%s: %s" % (key, err))
+                    errs.append("%s: %s" % (label, err))
             line("FAIL" if errs else "OK", "fan curve", "; ".join(errs) or CURVE_FILE)
         except (OSError, ValueError, KeyError, TypeError) as e:
             line("FAIL", "fan curve", "invalid %s: %s" % (CURVE_FILE, e))

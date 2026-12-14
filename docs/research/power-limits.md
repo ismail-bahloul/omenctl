@@ -28,6 +28,18 @@ the same envelope as `auto` but disables CPU boost. `eco` keeps the battery
 envelope even when plugged in. The chosen mode is stored in
 `/var/lib/omenctl/mode` and survives reboots and suspends.
 
+`perf` also selects the steeper perf fan curve in the fan daemon (same
+thresholds as the default curve, duties raised from ~65 °C), so in a sustained
+54 W load the fans are already well up before the 90 °C Tctl is reached; the
+other modes keep the default curve. The watcher above still only owns the SMU
+limits — the daemon just reads the stored mode each tick to pick its curve.
+
+In `perf` the two fans are coupled as well: the OMEN 15's main heatpipes are
+shared between the CPU and GPU, so both fans run at the higher of the two
+curve demands and the cooler fan's radiator helps the hot die. Coupling is on
+curve duties, not raw temperatures (each curve already encodes its die's
+thresholds). The other modes keep the fans independent.
+
 PM table fields used by the watcher:
 
 | Offset | Field |

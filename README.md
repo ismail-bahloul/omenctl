@@ -126,7 +126,7 @@ reboots and sleeps):
 - `auto`: the AC or battery envelope, following the power source;
 - `quiet`: auto with CPU boost off;
 - `eco`: the battery envelope kept on AC;
-- `perf`: everything unlocked.
+- `perf`: everything unlocked, on the steeper perf fan curve (see below).
 
 ## TUI
 
@@ -148,10 +148,24 @@ one; set either to `none` to disable it. Keys: `1`-`4` mode,
 
 `sudo omenctl curve cpu|gpu` edits the curve (or press `c` in the TUI). It is
 saved to `/etc/omenctl/fans.json` and the daemon reloads it within a second;
-without the file the embedded table is used. Keys: `↑`/`↓` step, `Tab` column,
-`←`/`→` ±1, `PgUp`/`PgDn` ±5, `1`/`2` fan, `s` save, `r` reset, `q` quit.
+without the file the embedded tables are used. Keys: `↑`/`↓` step, `Tab` column,
+`←`/`→` ±1, `PgUp`/`PgDn` ±5, `1`/`2` fan, `p` perf/default curve, `s` save,
+`r` reset, `q` quit.
 Validation keeps `up` increasing, `down` below `up`, and duty non-decreasing;
 an invalid file is ignored and the previous curve stays.
+
+There are two curves per fan. The default curve serves `auto`/`quiet`/`eco`;
+the perf curve (same thresholds, duties raised from ~65 °C — 70 % at 83 °C,
+85 % at 87 °C on the CPU fan) serves `perf`, whose 54 W / 90 °C-Tctl envelope
+the default only out-cools after the thermal limit is reached. The daemon
+follows the stored mode live and logs each switch. In `perf` the fans are also
+coupled: the OMEN 15's main heatpipes are shared by the CPU and GPU, so both
+fans run at the higher of the two curve demands (the cooler fan's radiator
+then helps the hot die). The other modes keep the fans independent. A manual
+speed still overrides the coupling for its own fan. In `fans.json` the perf
+curves live in a `"perf": {"cpu": …, "gpu": …}` section (version 2); a
+version-1 file without one still loads, and the embedded perf preset then
+stands. `r` in the editor resets whichever curve is on screen.
 The editor draws the curve live on the right: temperature on the x axis, duty on
 the y axis, coloured by the usual severity palette, with a marker on the current
 temperature. A step's effect is visible before saving.
