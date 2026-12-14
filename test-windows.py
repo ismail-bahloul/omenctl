@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Headless tests for the Windows profile path -- run on Linux, no hardware.
 
-omenctl_winrt needs ctypes.WinDLL, so it is replaced by a fake; ryzenadj.exe,
+omenwinrt needs ctypes.WinDLL, so it is replaced by a fake; ryzenadj.exe,
 powercfg and nvidia-smi are simulated at the function boundary. What is
 checked: the parsers (any Windows language), the Linux -> Windows mapping of
 a profile, the read-back, the retry-once contract, and guard's no-op.

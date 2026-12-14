@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless tests for omenctl_winrt -- the real module, with its Windows
+"""Headless tests for omenwinrt -- the real module, with its Windows
 bindings (ctypes.WinDLL, winreg) stubbed before import so this runs on
 Linux. The fake EC sits at the port level, so the ACPI transaction
 sequence in read_byte/write_byte/_drain is exercised, not bypassed.
@@ -77,7 +77,7 @@ def _load(name, filename):
     return mod
 
 
-winrt = _load("winrt", "omenctl_winrt.py")
+winrt = _load("winrt", "omenwinrt.py")
 
 
 # ---------------------------------------------------------------- fake EC --

@@ -13,11 +13,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax
-        run: python3 -m py_compile omenctl.py omenctl_winrt.py test-failpaths.py test-render.py test-profile.py test-windows.py test-winrt.py
+        run: python3 -m py_compile omenctl.py omenwinrt.py test-failpaths.py test-render.py test-profile.py test-windows.py test-winrt.py
       - name: Lint (pyflakes rules)
         run: |
           python3 -m pip install ruff
-          python3 -m ruff check --select F omenctl.py omenctl_winrt.py test-*.py
+          python3 -m ruff check --select F omenctl.py omenwinrt.py test-*.py
       - name: Shell scripts
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
@@ -50,4 +50,4 @@ jobs:
             exit 1
           fi
       - name: PowerShell syntax
-        run: pwsh -NoProfile -Command '$bad=@(); foreach ($f in @("install_win.ps1","uninstall_win.ps1","extract_driver.ps1")) { $tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs); if ($errs) { $bad += $errs } }; if ($bad) { $bad | ForEach-Object { Write-Output $_.Message }; exit 1 }; Write-Output "ps1 syntax ok"'
+        run: pwsh -NoProfile -Command '$bad=@(); foreach ($f in @("install-win.ps1","uninstall-win.ps1","extract-driver.ps1")) { $tokens=$null; $errs=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errs); if ($errs) { $bad += $errs } }; if ($bad) { $bad | ForEach-Object { Write-Output $_.Message }; exit 1 }; Write-Output "ps1 syntax ok"'

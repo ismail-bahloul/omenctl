@@ -15,7 +15,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "Run this from an elevated PowerShell: the EC driver is kernel-mode."
 }
 
-foreach ($f in @("omenctl.py", "omenctl_winrt.py", "extract_driver.ps1")) {
+foreach ($f in @("omenctl.py", "omenwinrt.py", "extract-driver.ps1")) {
     if (-not (Test-Path (Join-Path $Source $f))) { throw "missing $f in $Source" }
 }
 
@@ -32,8 +32,8 @@ if (-not $KeepOmenMon) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item (Join-Path $Source "omenctl.py") $InstallDir -Force
-Copy-Item (Join-Path $Source "omenctl_winrt.py") $InstallDir -Force
-Copy-Item (Join-Path $Source "extract_driver.ps1") $InstallDir -Force
+Copy-Item (Join-Path $Source "omenwinrt.py") $InstallDir -Force
+Copy-Item (Join-Path $Source "extract-driver.ps1") $InstallDir -Force
 if (Test-Path (Join-Path $Source "omenctl.cmd")) {
     Copy-Item (Join-Path $Source "omenctl.cmd") $InstallDir -Force
 }
@@ -153,7 +153,7 @@ if (-not (Test-Path $drvOut)) {
         Copy-Item $raDrv $drvOut -Force
         Write-Output "driver:    $drvOut (from RyzenAdj)"
     } else {
-        & (Join-Path $InstallDir "extract_driver.ps1")
+        & (Join-Path $InstallDir "extract-driver.ps1")
     }
 }
 

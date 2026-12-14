@@ -44,7 +44,7 @@ import argparse
 import contextlib
 try:
     import fcntl
-except ImportError:          # Windows: the named-mutex lock in omenctl_winrt is used
+except ImportError:          # Windows: the named-mutex lock in omenwinrt is used
     fcntl = None
 import glob
 import json
@@ -72,7 +72,7 @@ __version__ = "0.8.0"
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
-    import omenctl_winrt as winrt
+    import omenwinrt as winrt
 # children of a console-less pythonw must not flash a console window
 NO_WINDOW = {"creationflags": 0x08000000} if IS_WIN else {}   # CREATE_NO_WINDOW
 
@@ -2374,13 +2374,13 @@ def curve_main(stdscr, fan_key):
 
 def import_curses(cmd):
     """curses, or a way out that says how to get it (Windows has no _curses:
-    it comes from the windows-curses package, which install_win.ps1 adds)."""
+    it comes from the windows-curses package, which install-win.ps1 adds)."""
     try:
         import curses
         return curses
     except ImportError:
         if IS_WIN:
-            sys.exit("omenctl %s needs curses: rerun install_win.ps1, or "
+            sys.exit("omenctl %s needs curses: rerun install-win.ps1, or "
                      "`python -m pip install windows-curses`" % cmd)
         raise
 
@@ -2859,7 +2859,7 @@ def win_profile_checks():
     out = []
     exe = ryzenadj_exe()
     if not exe:
-        out.append(("FAIL", "ryzenadj", "ryzenadj.exe not found (install_win.ps1 -RyzenAdj)"))
+        out.append(("FAIL", "ryzenadj", "ryzenadj.exe not found (install-win.ps1 -RyzenAdj)"))
     else:
         lim = win_pm_limit_values(fresh=True)
         if lim:
@@ -2905,7 +2905,7 @@ def apply_profile_win(name, ops, boost=True):
                     plog("WARN: powercfg %s %s=%d failed" % (flag, alias, value))
         ops.run(["powercfg", "/setactive", "SCHEME_CURRENT"])   # makes them live
         if not exe:
-            plog("WARN: ryzenadj.exe not found (install_win.ps1 -RyzenAdj, "
+            plog("WARN: ryzenadj.exe not found (install-win.ps1 -RyzenAdj, "
                  "or OMENCTL_RYZENADJ); SMU limits not set")
         else:
             rc, out = ops.run_text([exe] + p["ryzenadj"])

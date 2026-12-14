@@ -37,14 +37,14 @@ foreach ($t in @("omenctl", "omenctl-profile")) {
     }
 }
 
-# The WinRing0 service omenctl_winrt creates on demand (removed on clean
+# The WinRing0 service omenwinrt creates on demand (removed on clean
 # exit; this catches an abnormal one). Other tools load the same driver
 # under their own service names, which are not touched.
 Stop-Service -Name "R0OmenCtl" -ErrorAction SilentlyContinue
 & sc.exe delete R0OmenCtl *> $null
 Write-Output "service:   R0OmenCtl deleted (if present)"
 
-# The user PATH entry (kind preserved, as in install_win.ps1).
+# The user PATH entry (kind preserved, as in install-win.ps1).
 $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
 $rawPath = $envKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 $pathKind = [Microsoft.Win32.RegistryValueKind]::String
