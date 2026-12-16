@@ -100,6 +100,16 @@ heatpipes.
 A manual speed is kept at any temperature below 100 °C, where both fans always go
 to 100 %. It is forgotten when the daemon restarts.
 
+## Colours
+
+Temperatures are always green, yellow, orange, then red from 85 °C. On KDE, the rest
+of the TUI follows your Material You colours when there are some. For the built-in
+colours everywhere:
+
+```sh
+sudo OMENCTL_THEME=off OMENCTL_KONSOLE_THEME=off omenctl tui
+```
+
 ## When something looks wrong
 
 `sudo omenctl stop` gives the fans back to the laptop. If that fails,

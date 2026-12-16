@@ -78,6 +78,12 @@ Color=12,10,15
         # only two colours in this scheme: too few for a ramp, so the KDE roles stay
         assert exact[int(oc.GREEN.rsplit(";", 1)[1])] == "#31C193"
         assert oc.GREEN != oc.RED
+        # temperatures ignore the theme, even one whose green rounds to the same entry
+        bands = [oc._temp_code(t) for t in (40, 65, 80, 90)]
+        assert bands == ["38;5;114", "38;5;221", "38;5;214", "38;5;203"] and oc.GREEN not in bands
+        near = oc._theme_code("#88d888")
+        assert oc._hex_256("#88d888") == 114 and near not in bands
+        assert exact[114] == "#87d787" and oc._ansi(near) == "38;5;114"
         assert oc.MUTED and oc.OUTLINE and oc.MUTED != oc.OUTLINE, "edges tinted by the scheme"
     finally:
         os.environ.pop("OMENCTL_THEME", None)

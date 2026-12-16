@@ -803,6 +803,9 @@ def _color(on):
 # die, the TUI legend) carry the same meaning without colour.
 GREEN, YELLOW, ORANGE, RED, BLUE, PURPLE = (
     "38;5;114", "38;5;221", "38;5;214", "38;5;203", "38;5;39", "38;5;111")
+# Temperatures, coolest band first. A theme never changes these: on a blue wallpaper
+# a hot die would be a pale lilac, and the reader should not have to learn that.
+TEMP_CODES = (GREEN, YELLOW, ORANGE, RED)
 # Text and card edges in the TUI, tinted by the Konsole scheme (None = just dim them).
 MUTED = OUTLINE = None
 # index -> the exact #rrggbb it stands for, for a terminal that can show true colour
@@ -977,14 +980,16 @@ def load_theme():
     """Material You colours, from the Konsole scheme: the source Zed, btop, kitty and
     the prompt all derive from, regenerated on every wallpaper change.
 
-    Severity uses nothing else: the scheme's own colours, ordered from its coolest hue
-    to its hottest (_palette_ramp). It is only a green-to-red ramp when the wallpaper
-    has warm colours; on a blue wallpaper it runs blue to lilac, and the `!` on a hot
-    die carries the alarm. Without a Konsole scheme (or with too few colours in it),
-    the semantic roles of the KDE scheme are used (Positive, Neutral, Negative).
+    Temperatures stay green to red (TEMP_CODES). Every other good / warning colour is
+    the scheme's own, ordered from its coolest hue to its hottest (_palette_ramp): on a
+    blue wallpaper that runs blue to lilac. Without a Konsole scheme (or with too few
+    colours in it), the semantic roles of the KDE scheme are used (Positive, Neutral,
+    Negative).
     """
     global GREEN, YELLOW, ORANGE, RED, BLUE, PURPLE, MUTED, OUTLINE
     THEME_EXACT.clear()
+    # taken first, so a theme colour that rounds to one of these gets its own number
+    THEME_EXACT.update((i, "#%02x%02x%02x" % _xterm_rgb(i)) for i in map(_code_index, TEMP_CODES))
 
     path = _theme_path()
     if path:
@@ -1033,7 +1038,7 @@ def load_theme():
 
 
 def _temp_code(t):
-    return GREEN if t < 60 else YELLOW if t < 75 else ORANGE if t < 85 else RED
+    return TEMP_CODES[0 if t < 60 else 1 if t < 75 else 2 if t < 85 else 3]
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -1599,7 +1604,8 @@ def init_pairs():
         curses.init_pair(n, n, -1)
         pairs[n] = n
     if curses.COLORS >= 256:
-        codes = {_code_index(c) for c in (GREEN, YELLOW, ORANGE, RED, BLUE, PURPLE, MUTED, OUTLINE)}
+        codes = {_code_index(c) for c in TEMP_CODES +
+                 (GREEN, YELLOW, ORANGE, RED, BLUE, PURPLE, MUTED, OUTLINE)}
         for i, code in enumerate(sorted(c for c in codes if c is not None), start=8):
             if curses.COLORS > 256:
                 # true colour: curses takes 0xRRGGBB here, so a palette number must be
@@ -2462,7 +2468,7 @@ class CurveEditor:
         return False
 
     def _chart(self, thr, width, height):
-        key = (tuple(thr), width, height, GREEN, YELLOW, ORANGE, RED)   # a new theme recolours
+        key = (tuple(thr), width, height)
         if self.chart_cache[0] != key:
             self.chart_cache = (key, curve_graph(thr, width, height))
         return self.chart_cache[1]
