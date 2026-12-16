@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Omenctl -- fans and power for HP OMEN laptops. Fan control is verified on
-one board and calibrated on the others; power profiles are portable.
+"""Omenctl -- tuning for HP OMEN laptops: power limits, clocks, fans. Fan
+control is verified on one board and calibrated on the others; power profiles
+are portable.
 
 Subcommands:
 
@@ -20,6 +21,7 @@ Subcommands:
              without --run), so the fan commands work there too.
     profile  apply a CPU/GPU power profile (ac|battery|perf|quiet|eco|auto|guard).
              The result is read back; a mismatch is retried once and exit 1.
+    tune     set the watts, Tctl and clocks of a profile (profiles.json).
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
 
 Safety contract, from the measurements in docs/research/safety.md:
@@ -70,7 +72,7 @@ except ImportError:          # Windows: no syslog; it becomes a no-op
     syslog = _NullSyslog()
 import time
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -2695,6 +2697,23 @@ PROFILES = {
         "wifi_ps": "on", "igpu_dpm": "low",   # ~-3 W idle, costs CPU memory bandwidth
     },
 }
+
+# What `omenctl tune` changes on top of PROFILES, in /etc/omenctl/profiles.json:
+# {"version": 1, "perf": {"slow": 45, "gpu": "500-1800"}}. Same names and values
+# as on the command line; a setting that is absent keeps its built-in value.
+PROFILE_FILE = os.environ.get("OMENCTL_PROFILE_FILE", "/etc/omenctl/profiles.json")
+TUNE_LIMITS = {
+    # setting -> (ryzenadj argument, unit scale, lowest, highest, unit). The
+    # highest values are omenctl's own ceiling, not a promise that a laptop can
+    # hold them: the SMU still throttles on Tctl, TDC and EDC, which stay put.
+    "stapm": ("--stapm-limit", 1000, 8, 80, "W"),
+    "slow": ("--slow-limit", 1000, 8, 80, "W"),
+    "fast": ("--fast-limit", 1000, 8, 80, "W"),
+    "apu": ("--apu-slow-limit", 1000, 8, 80, "W"),
+    "tctl": ("--tctl-temp", 1, 60, 95, "C"),
+}
+TUNE_KEYS = tuple(TUNE_LIMITS) + ("cpu", "gpu")
+CPU_MHZ, GPU_MHZ = (1200, 6500), (0, 4000)
 BOOT_SEEN = "/run/omenctl.boot-seen"
 BOOST = "/sys/devices/system/cpu/cpufreq/boost"
 NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"     # Intel: inverted
@@ -2809,9 +2828,115 @@ def freq_cap(p):
     """The profile's clock cap. "No cap" is this CPU's own maximum, so a faster
     chip than the 5800H is not held back (nor a slower one reported as failed)."""
     hw = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    if p.get("capped"):             # `tune cpu=`: a cap the user asked for
+        return min(p["fmax"], hw or p["fmax"])
     if p["fmax"] >= FMAX_UNCAPPED and hw and abs(hw - p["fmax"]) > 1000:
         return hw
     return p["fmax"]
+
+
+def profile_values(p):
+    """A profile as the `tune` settings: {"slow": 54, ..., "cpu": "max", "gpu": ...}."""
+    args = dict(a.split("=", 1) for a in p["ryzenadj"] if "=" in a)
+    out = {k: int(args[spec[0]]) // spec[1] for k, spec in TUNE_LIMITS.items()}
+    out["cpu"] = ("max" if p["fmax"] >= FMAX_UNCAPPED and not p.get("capped")
+                  else p["fmax"] // 1000)
+    out["gpu"] = next((a[1].replace(",", "-") for a in p["nvidia"] if a[0] == "-lgc"), "max")
+    return out
+
+
+def parse_setting(key, value):
+    """One setting from the file or the command line; ValueError says what is wrong."""
+    if key not in TUNE_KEYS:
+        raise ValueError("unknown setting %r (choose from %s)" % (key, ", ".join(TUNE_KEYS)))
+    text = "" if isinstance(value, bool) else str(value).strip().lower()
+    if key in ("cpu", "gpu") and text == "max":
+        return "max"
+    if key == "gpu":
+        m = re.fullmatch(r"(\d{1,5})-(\d{1,5})", text, re.A)
+        if not m:
+            raise ValueError("gpu: give a range in MHz like 500-1800, or max")
+        low, high = int(m[1]), int(m[2])
+        if not GPU_MHZ[0] <= low <= high <= GPU_MHZ[1] or not high:
+            raise ValueError("gpu: need %d <= low <= high <= %d MHz" % GPU_MHZ)
+        return "%d-%d" % (low, high)
+    low, high, unit = CPU_MHZ + ("MHz",) if key == "cpu" else TUNE_LIMITS[key][2:]
+    if not re.fullmatch(r"\d{1,5}", text, re.A) or not low <= int(text) <= high:
+        raise ValueError("%s: need a whole number from %d to %d %s%s"
+                         % (key, low, high, unit, ", or max" if key == "cpu" else ""))
+    return int(text)
+
+
+def check_settings(name, changes):
+    """`changes` parsed and checked as a set, against the built-in profile."""
+    if name not in PROFILES:
+        raise ValueError("unknown profile %r (choose from %s)" % (name, ", ".join(PROFILES)))
+    if not isinstance(changes, dict):
+        raise ValueError("%s: need settings like {\"slow\": 45}" % name)
+    clean = {k: parse_setting(k, v) for k, v in changes.items()}
+    full = dict(profile_values(PROFILES[name]), **clean)
+    for key in ("slow", "stapm"):
+        if full["fast"] < full[key]:
+            raise ValueError("%s: fast (%d W) is the short peak, it cannot be below %s (%d W)"
+                             % (name, full["fast"], key, full[key]))
+    return clean
+
+
+def load_tuning():
+    """-> ({profile: settings}, error or None). An invalid file is ignored whole:
+    half a tuning would be a power envelope nobody chose."""
+    try:
+        with open(PROFILE_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.pop("version", 1) != 1:
+            raise ValueError("not a version 1 profile file")
+        return {name: check_settings(name, s) for name, s in data.items()}, None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return {}, str(e)
+
+
+def save_tuning(tuning):
+    """Replace the file atomically; without any setting left, remove it."""
+    data = {name: s for name, s in tuning.items() if s}
+    if not data:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(PROFILE_FILE)
+        return
+    os.makedirs(os.path.dirname(PROFILE_FILE) or ".", exist_ok=True)
+    tmp = PROFILE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(dict({"version": 1}, **data), f, indent=2)
+        f.write("\n")
+    os.replace(tmp, PROFILE_FILE)
+
+
+def tuned_profile(name, changes=None):
+    """PROFILES[name] with the user's settings on top. Read on every use, so the
+    guard and the watcher follow the file without a restart."""
+    p = PROFILES[name]
+    if changes is None:
+        changes = load_tuning()[0].get(name)
+    if not changes:
+        return p
+    p = dict(p)
+    limits = {TUNE_LIMITS[k][0]: v * TUNE_LIMITS[k][1]
+              for k, v in changes.items() if k in TUNE_LIMITS}
+    p["ryzenadj"] = ["%s=%d" % (a.split("=")[0], limits[a.split("=")[0]])
+                     if a.split("=")[0] in limits else a for a in p["ryzenadj"]]
+    if "cpu" in changes:
+        p["capped"] = changes["cpu"] != "max"
+        p["fmax"] = changes["cpu"] * 1000 if p["capped"] else FMAX_UNCAPPED
+    if "gpu" in changes:
+        lock = (["-rgc"] if changes["gpu"] == "max"
+                else ["-lgc", changes["gpu"].replace("-", ",")])
+        p["nvidia"] = [lock if a[0] == "-lgc" else a for a in p["nvidia"]]
+    v = profile_values(p)
+    p["label"] = "%d W / %d W peak / Tctl %d C / CPU %s / GPU %s MHz (tuned)" % (
+        v["slow"], v["fast"], v["tctl"],
+        "max" if v["cpu"] == "max" else "%d MHz" % v["cpu"], v["gpu"])
+    return p
 
 
 def nvidia_ready():
@@ -2925,7 +3050,7 @@ def verify_profile(name, boost, iface):
     This is the repo's own rule applied to the tool: 'applied' is not 'took'.
     The tolerance covers the SMU's float rounding (~1 W).
     """
-    p = PROFILES[name]
+    p = tuned_profile(name)
     problems = limit_problems(p, pm_limit_values()) if has_smu() else []
 
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
@@ -2967,8 +3092,11 @@ def apply_profile(name, ops, boost=True):
     """Apply a profile, then prove it took; retry once on a mismatch."""
     if IS_WIN:
         return apply_profile_win(name, ops, boost)
-    p = PROFILES[name]
+    p = tuned_profile(name)
     plog("%s profile" % name.upper())
+    bad = load_tuning()[1]
+    if bad:
+        plog("WARN: ignoring %s (%s); built-in limits used" % (PROFILE_FILE, bad))
     iface = wifi_iface()
     problems = []
     for attempt in (1, 2):
@@ -3125,13 +3253,14 @@ def pcfg_get(alias):
 def win_power_settings(p, boost):
     """The power-scheme side of a profile: [(powercfg alias, index)]."""
     return [("PERFBOOSTMODE", WIN_BOOST_ON if boost else WIN_BOOST_OFF),
-            ("PROCFREQMAX", 0 if p["fmax"] >= WIN_FMAX_UNCAPPED else p["fmax"] // 1000),
+            ("PROCFREQMAX", 0 if p["fmax"] >= WIN_FMAX_UNCAPPED and not p.get("capped")
+             else p["fmax"] // 1000),
             ("PERFEPP", WIN_EPP[p["epp"]])]
 
 
 def verify_profile_win(name, boost):
     """Windows read-back: the SMU limits and the scheme values. [] = it took."""
-    p = PROFILES[name]
+    p = tuned_profile(name)
     problems = limit_problems(p, win_pm_limit_values(fresh=True))
     for alias, value in win_power_settings(p, boost):
         cur = pcfg_get(alias)
@@ -3176,13 +3305,16 @@ def win_profile_checks():
 def limits_on_target():
     """True when the SMU limits already match the stored mode (guard's no-op)."""
     got = win_pm_limit_values(fresh=True)
-    return bool(got) and not limit_problems(PROFILES[mode_profile(read_mode())], got)
+    return bool(got) and not limit_problems(tuned_profile(mode_profile(read_mode())), got)
 
 
 def apply_profile_win(name, ops, boost=True):
     """apply_profile for Windows: same retry-once and read-back contract."""
-    p = PROFILES[name]
+    p = tuned_profile(name)
     plog("%s profile" % name.upper())
+    bad = load_tuning()[1]
+    if bad:
+        plog("WARN: ignoring %s (%s); built-in limits used" % (PROFILE_FILE, bad))
     exe = ryzenadj_exe()
     problems, rc, taken = [], 0, False
     for attempt in (1, 2):
@@ -3414,6 +3546,99 @@ def cmd_profile(args):
     return 0 if ok else 1
 
 
+TUNE_HELP = """\
+profiles: perf (mode perf), ac (auto and quiet, plugged in),
+          battery (eco, and auto or quiet on battery)
+
+settings:
+  slow, stapm   sustained CPU package power, in W
+  fast          short peak power, in W
+  apu           APU-only limit, in W
+  tctl          temperature the CPU throttles at, in C
+  cpu           highest CPU clock in MHz, or max
+  gpu           NVIDIA clock range in MHz, like 500-1800, or max
+
+examples:
+  omenctl tune                          show every profile
+  omenctl tune perf slow=45 stapm=45 fast=55 tctl=85
+  omenctl tune battery cpu=2000 -n      check it, change nothing
+  omenctl tune perf reset               back to the built-in values
+
+The CPU values are read back after every apply. Watt limits need an AMD CPU.
+"""
+
+
+def tune_table(tuning):
+    """The profiles as aligned rows; * marks a value that is not the built-in one."""
+    rows = [["profile"] + list(TUNE_KEYS)]
+    for name in PROFILES:
+        mine = tuning.get(name, {})
+        base = profile_values(PROFILES[name])
+        values = dict(base, **mine)
+        rows.append([name] + ["%s%s" % (values[k], "*" if values[k] != base[k] else "")
+                              for k in TUNE_KEYS])
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return ["  ".join(c.ljust(w) if i == 0 else c.rjust(w)
+                      for i, (c, w) in enumerate(zip(r, widths))) for r in rows]
+
+
+def cmd_tune(args):
+    """Show or change the power profiles. A change is checked as a set, saved, and
+    applied at once (with the usual read-back) when that profile is in use."""
+    tuning, bad = load_tuning()
+    if bad:
+        print("%s is ignored: %s" % (PROFILE_FILE, bad), file=sys.stderr)
+        if args.profile and not args.dry_run:
+            print("fix or delete it first", file=sys.stderr)
+            return 1
+    if args.profile is None or not args.settings:
+        print("\n".join(tune_table(tuning)))
+        print("W, C and MHz. * = changed. In use: %s (mode %s)"
+              % (mode_profile(read_mode()), read_mode()))
+        return 1 if bad else 0
+    name = args.profile
+    try:
+        if args.settings == ["reset"]:
+            mine = {}
+        else:
+            given = {}
+            for item in args.settings:
+                key, eq, value = item.lower().partition("=")
+                if not eq:
+                    raise ValueError("%r: write settings as name=value, or just reset" % item)
+                if key in TUNE_LIMITS and not IS_WIN and not has_smu():
+                    raise ValueError("%s: watt and Tctl limits need an AMD CPU" % key)
+                given[key] = value
+            mine = check_settings(name, dict(tuning.get(name, {}), **given))
+    except ValueError as e:
+        print("omenctl tune: %s" % e, file=sys.stderr)
+        return 2
+    base = profile_values(PROFILES[name])
+    tuning[name] = {k: v for k, v in mine.items() if v != base[k]}
+    if not args.dry_run:
+        save_tuning(tuning)
+    print("\n".join(tune_table(tuning)))
+    tested = profile_values(PROFILES["perf"])       # the highest values ever measured
+    over = [k for k in TUNE_LIMITS if tuning[name].get(k, 0) > tested[k]]
+    if over:
+        print("note: %s above the highest value tested (%s); watch the temperatures"
+              % (", ".join(over), ", ".join("%s %d %s" % (k, tested[k], TUNE_LIMITS[k][4])
+                                            for k in over)))
+    if args.dry_run:
+        print("dry run: nothing saved, nothing applied")
+        return 0
+    if mode_profile(read_mode()) != name:
+        print("saved; used the next time the %s profile applies" % name)
+        return 0
+    if not IS_WIN:
+        syslog.openlog("omenctl-profile")
+    if apply_stored_mode(Ops(False)) is False:
+        print("saved, but it did not fully apply. To go back: omenctl tune %s reset" % name)
+        return 1
+    print("saved and applied")
+    return 0
+
+
 # ------------------------------------------------------------------ watch --
 # Re-applies the stored mode the instant the firmware clobbers the limits.
 # Ported from power-profile-watch; two independent ways the limits leave the
@@ -3456,7 +3681,7 @@ def drain(fd):
 
 def target_pm_limits():
     """The PM-table tuple the stored mode should produce (for the watcher)."""
-    want = expected_limits(PROFILES[mode_profile(read_mode())])
+    want = expected_limits(tuned_profile(mode_profile(read_mode())))
     keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
     if not all(k in want for k in keys):
         return None
@@ -4059,6 +4284,10 @@ def cmd_doctor(_args):
     profile = sysfs("/sys/firmware/acpi/platform_profile")
     line("OK" if profile else "WARN", "platform_profile", profile or "not exposed")
 
+    tuning, bad = load_tuning()
+    line("FAIL" if bad else "OK", "power tuning",
+         "ignored: %s" % bad if bad else
+         "changed: " + ", ".join(sorted(tuning)) if tuning else "built-in profiles")
     if not os.path.exists(CURVE_FILE):
         line("OK", "fan curve", "embedded defaults (%s absent)" % CURVE_FILE)
     else:
@@ -4448,10 +4677,12 @@ def run_calibration(args, product, board, ev):
 def _apply_win_paths():
     """Everything writable lives under %ProgramData%\\omenctl on Windows."""
     global LOCK, FAN_OVERRIDE, CURVE_FILE, MODE_FILE, BOOT_SEEN, APPLY_LOCK, LAST_APPLY
+    global PROFILE_FILE
     d = winrt.data_dir()
     LOCK = os.path.join(d, "omenctl.lock")
     FAN_OVERRIDE = os.path.join(d, "fans")
     CURVE_FILE = os.environ.get("OMENCTL_CURVE_FILE", os.path.join(d, "fans.json"))
+    PROFILE_FILE = os.environ.get("OMENCTL_PROFILE_FILE", os.path.join(d, "profiles.json"))
     MODE_FILE = os.path.join(d, "mode")
     BOOT_SEEN = os.path.join(d, "boot-seen")
     APPLY_LOCK = os.path.join(d, "profile.lock")
@@ -4491,7 +4722,7 @@ def main():
         winrt.enable_vt()
     ap = argparse.ArgumentParser(
         prog="omenctl",
-        description="Fans and power for HP OMEN laptops. On a model that is not "
+        description="Tuning for HP OMEN laptops: power limits, clocks and fans. On a model that is not "
                     "verified yet, start with `probe` and `calibrate`. "
                     "(Design notes: see the top of omenctl.py.)")
     ap.add_argument("--version", action="version",
@@ -4540,6 +4771,15 @@ def main():
     p.add_argument("-n", "--dry-run", action="store_true",
                    help="print what would be written/run, change nothing")
     p.set_defaults(func=cmd_profile)
+
+    p = sub.add_parser("tune", formatter_class=argparse.RawDescriptionHelpFormatter,
+                       help="set the watts, Tctl and clocks of a power profile",
+                       description=TUNE_HELP)
+    p.add_argument("profile", nargs="?", choices=sorted(PROFILES))
+    p.add_argument("settings", nargs="*", metavar="NAME=VALUE|reset")
+    p.add_argument("-n", "--dry-run", action="store_true",
+                   help="check the values, save and apply nothing")
+    p.set_defaults(func=cmd_tune)
 
     p = sub.add_parser("boost", help="CPU boost on|off (off = quiet mode)")
     p.add_argument("state", nargs="?", default="status", choices=["on", "off", "status"])

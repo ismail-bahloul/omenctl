@@ -18,6 +18,7 @@ spec = importlib.util.spec_from_file_location("oc", os.path.join(HERE, "omenctl.
 oc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oc)
 
+oc.PROFILE_FILE = tempfile.mktemp()     # never the real machine's tuning
 oc.cpu_vendor = lambda: "AuthenticAMD"      # the CI runner may be an Intel
 CPU0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
 
@@ -122,6 +123,102 @@ def other_cpu_test():
         (oc.cpu_vendor, oc.pm_limit_values, oc.sysfs, oc.read_int,
          oc.igpu_dpm_path, oc.os.path.exists) = old
     print("PASS  other CPUs: no SMU on Intel, no_turbo, the CPU's own maximum clock")
+
+
+def tune_test():
+    """profiles.json: what it changes, what it refuses, and what `tune` applies."""
+    import contextlib
+    import io
+    import json
+    import types
+
+    def put(text):
+        with open(oc.PROFILE_FILE, "w") as f:
+            f.write(text)
+
+    def tune(profile, *settings, dry=False):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = oc.cmd_tune(types.SimpleNamespace(profile=profile, dry_run=dry,
+                                                   settings=list(settings)))
+        return rc, out.getvalue()
+
+    for name, p in oc.PROFILES.items():       # nothing tuned: the built-in profile itself
+        assert oc.tuned_profile(name) is p
+        assert oc.check_settings(name, oc.profile_values(p)) == oc.profile_values(p)
+
+    put('{"version": 1, "perf": {"slow": 45, "tctl": 85, "cpu": 4000, "gpu": "600-1500"}}')
+    p = oc.tuned_profile("perf")
+    want = oc.expected_limits(p)
+    assert (want["PPT LIMIT SLOW"], want["THM LIMIT CORE"]) == (45.0, 85.0), want
+    assert want["PPT LIMIT FAST"] == 65.0, "an absent setting keeps its built-in value"
+    assert p["nvidia"] == [["-rmc"], ["-lgc", "600,1500"]] and p["fmax"] == 4000000
+    assert "45 W" in p["label"] and "tuned" in p["label"]
+    assert oc.tuned_profile("ac") is oc.PROFILES["ac"]
+    assert oc.PROFILES["perf"]["nvidia"][1] == ["-lgc", "500,2100"], "built-ins untouched"
+
+    old_int = oc.read_int
+    try:
+        oc.read_int = lambda path: 5000000                # a faster CPU than the 5800H
+        assert oc.freq_cap(oc.PROFILES["perf"]) == 5000000
+        assert oc.freq_cap(oc.tuned_profile("perf", {"cpu": 4600})) == 4600000
+        assert oc.freq_cap(oc.tuned_profile("perf", {"cpu": 6000})) == 5000000
+        assert oc.freq_cap(oc.tuned_profile("battery", {"cpu": "max"})) == 5000000
+    finally:
+        oc.read_int = old_int
+    assert dict(oc.win_power_settings(oc.tuned_profile("perf", {"cpu": 4600}), True))[
+        "PROCFREQMAX"] == 4600
+    assert ["-rgc"] in oc.tuned_profile("ac", {"gpu": "max"})["nvidia"]
+    assert "--power-saving" in oc.tuned_profile("battery", {"slow": 12})["ryzenadj"]
+
+    for bad in ('{"perf": {"slow": 200}}', '{"perf": {"slow": true}}', "[]", "{",
+                '{"perf": {"slow": 4}}', '{"perf": {"slow": 45.5}}', '{"perf": []}',
+                '{"perf": {"tctl": 100}}', '{"perf": {"fast": 40}}', '{"turbo": {}}',
+                '{"perf": {"volts": 1}}', '{"perf": {"gpu": "1800-500"}}',
+                '{"perf": {"gpu": "500,1800"}}', '{"perf": {"cpu": 100}}',
+                '{"perf": {"gpu": "0-0"}}', '{"version": 2}',
+                '{"ac": {"slow": 25}, "perf": {"slow": "--foo"}}'):
+        put(bad)
+        assert oc.load_tuning()[0] == {} and oc.load_tuning()[1], bad
+        assert oc.tuned_profile("ac") is oc.PROFILES["ac"], "a bad file is ignored whole"
+    assert tune("perf", "slow=45")[0] == 1, "a broken file is not silently replaced"
+    os.unlink(oc.PROFILE_FILE)
+
+    old = oc.read_mode, oc.source_profile, oc.apply_stored_mode
+    applied, result = [], [True]
+    oc.read_mode, oc.source_profile = lambda: "perf", lambda: "ac"
+    oc.apply_stored_mode = lambda ops: applied.append(1) or result[0]
+    try:
+        rc, out = tune("perf", "slow=45", "STAPM=45", dry=True)
+        assert rc == 0 and "45*" in out and not os.path.exists(oc.PROFILE_FILE) and not applied
+        rc, out = tune("perf", "slow=45", "STAPM=45")
+        assert rc == 0 and len(applied) == 1 and "saved and applied" in out, out
+        assert json.load(open(oc.PROFILE_FILE)) == {"version": 1,
+                                                    "perf": {"slow": 45, "stapm": 45}}
+        rc, out = tune("ac", "fast=40")                   # not the profile in use
+        assert rc == 0 and len(applied) == 1 and "next time" in out, out
+        for wrong in ("slow=70", "slow", "slow=", "slow=abc", "nope=1", "reset"):
+            before = open(oc.PROFILE_FILE).read()
+            rc, out = tune("perf", "cpu=4000", wrong)
+            assert rc == 2 and open(oc.PROFILE_FILE).read() == before, (wrong, out)
+        rc, out = tune("perf", "slow=60")
+        assert rc == 0 and "above the highest value tested (slow 54 W)" in out, out
+        result[0] = False
+        rc, out = tune("perf", "tctl=80")
+        assert rc == 1 and "omenctl tune perf reset" in out, "a failed read-back is said"
+        result[0] = True
+        assert tune("perf", "slow=54", "stapm=54", "tctl=90")[0] == 0
+        assert "perf" not in json.load(open(oc.PROFILE_FILE)), "built-in values are not stored"
+        assert tune("ac", "reset")[0] == 0 and not os.path.exists(oc.PROFILE_FILE)
+        oc.cpu_vendor = lambda: "GenuineIntel"
+        rc, out = tune("perf", "slow=45")
+        assert rc == 2 and "AMD" in out
+        assert tune("perf", "cpu=4000")[0] == 0
+        assert tune("perf", "reset")[0] == 0
+    finally:
+        oc.cpu_vendor = lambda: "AuthenticAMD"
+        oc.read_mode, oc.source_profile, oc.apply_stored_mode = old
+    print("PASS  tune: settings, bounds, bad files, apply, reset, Intel")
 
 
 def target_test():
@@ -274,6 +371,7 @@ def main():
     expected_test()
     verify_test()
     other_cpu_test()
+    tune_test()
     target_test()
     stored_mode_test()
     capability_gate_test()

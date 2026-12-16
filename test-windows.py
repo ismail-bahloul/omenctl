@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("oc", os.path.join(HERE, "omenctl.py"))
 oc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oc)
+oc.PROFILE_FILE = os.path.join(HERE, "no-such-profiles.json")    # never the real tuning
 
 RYZENADJ_INFO = """\
 CPU Family: Cezanne
