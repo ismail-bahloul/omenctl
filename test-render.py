@@ -21,7 +21,7 @@ POWER = {
     "bat_w": 18.0, "bat_status": "Full", "bat_wh": 59.2,
     "pkg_w": 18.0, "gov": "powersave", "fmax": 3200000, "boost": False,
     "dgpu": "nvidia", "dpm": "auto", "bat_pct": 100,
-    "bat_cap": (70.9, 59.2), "bat_cycles": 133, "bat_extender": True,
+    "bat_cycles": 133, "bat_extender": True,
     "ac": True, "mode": "quiet",
 }
 
@@ -373,8 +373,12 @@ def tui_test():
 
     labels = [r[0] for r in oc._tui_power_rows(POWER)]
     assert labels == ["cpu pkg", "cpu", "gpu"], labels
-    assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "health", "limit"]
+    assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "cycles", "limit"]
     assert "limit" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_extender=False))]
+    # no health figure anywhere: the BIOS charge cap would read as wear
+    assert not any("health" in k or k.endswith("_wh") for k in oc._battery_json(POWER))
+    assert "health" not in "\n".join(oc.render_power(POWER, 8, lambda c, s: s, 58))
+    assert "cycles" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_cycles=0))]
     assert oc._tui_battery_rows(dict(POWER, bat_pct=None)) == []
     discharging = dict(POWER, bat_status="Discharging", bat_w=20.0)
     assert [r[0] for r in oc._tui_power_rows(discharging)][1] == "system"

@@ -72,7 +72,7 @@ except ImportError:          # Windows: no syslog; it becomes a no-op
     syslog = _NullSyslog()
 import time
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -1156,23 +1156,6 @@ class PkgPower:
         return (e1 - e0) / 1e6 / (t1 - t0) if t1 > t0 else None
 
 
-BAT_REGS = 0x70     # EC: BADC design mAh, BFCC reported-full mAh, BADV mV (u16 LE)
-
-
-def battery_capacity(rig):
-    """-> (design Wh, full Wh) from the EC, or None. sysfs is no use here: the
-    DSDT copies BFCC into both energy_full and energy_full_design, so the real
-    design capacity (BADC) is never exported (docs/research/battery.md)."""
-    try:
-        raw = rig.ec_read(BAT_REGS, 6)
-        badc, bfcc, badv = (int.from_bytes(raw[i:i + 2], "little") for i in (0, 2, 4))
-    except (OSError, ValueError):
-        return None
-    if len(raw) != 6 or not (badc and bfcc and badv):
-        return None
-    return badc * badv / 1e6, bfcc * badv / 1e6
-
-
 def current_mode(p):
     """The user-facing profile in effect: auto | quiet | eco | perf."""
     return p["mode"]
@@ -1188,14 +1171,15 @@ def battery_extender(rig):
         return None
 
 
-def power_state(ra, rig, pkg_w, battery=None):
-    """Platform/power facts for `status`, from sysfs and the SMU PM table. `battery`
-    = (capacity, extender) if the caller already read them from the EC."""
-    cap, extender = battery or (battery_capacity(rig), battery_extender(rig))
+def power_state(ra, rig, pkg_w, extender=None):
+    """Platform/power facts for `status`, from sysfs and the SMU PM table. `extender`
+    is battery_extender(), read by the caller. There is no battery health here on
+    purpose: that BIOS option lowers the reported full capacity, so full / design
+    reads as wear the pack does not have (docs/research/battery.md)."""
     if IS_WIN:
         if pkg_w is None:
             pkg_w = win_pkg_watts()   # no RAPL on Windows: ryzenadj --info instead
-        return winrt.power_state(ra, rig, pkg_w, cap, extender, read_mode())
+        return winrt.power_state(ra, rig, pkg_w, extender, read_mode())
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
     gov = sysfs(cpu0 + "scaling_governor")
     fmax = read_int(cpu0 + "scaling_max_freq")
@@ -1217,7 +1201,6 @@ def power_state(ra, rig, pkg_w, battery=None):
             "bat_status": sysfs(bat + "status"),
             "bat_w": power_now / 1e6 if power_now else None,
             "bat_wh": (read_int(bat + "energy_now") or 0) / 1e6,
-            "bat_cap": cap,
             "bat_extender": extender,
             "bat_cycles": read_int(bat + "cycle_count"),
             "profile": sysfs("/sys/firmware/acpi/platform_profile")}
@@ -1274,14 +1257,8 @@ def render_power(p, bar_w, paint, width):
         lines.append(_row("charge", "%s %s" % (paint("1", "%d%%" % p["bat_pct"]),
                                                paint("90", p["bat_status"] + into_battery)),
                           paint))
-        if p["bat_cap"]:
-            design, full = p["bat_cap"]
-            health = 100.0 * full / design
-            code = GREEN if health >= 80 else YELLOW if health >= 60 else RED
-            cycles = " · %d cycles" % p["bat_cycles"] if p["bat_cycles"] else ""
-            lines.append(_row("health", "%s %s" % (
-                paint("1;" + code, "%.0f%%" % health),
-                paint("90", "(%.1f / %.1f Wh%s)" % (full, design, cycles))), paint))
+        if p["bat_cycles"]:
+            lines.append(_row("cycles", "%d" % p["bat_cycles"], paint))
         if p["bat_extender"] is not None:
             lines.append(_row("limit", paint(YELLOW, "adaptive extender on (BIOS caps the charge)")
                               if p["bat_extender"] else paint("90", "adaptive extender off"),
@@ -1372,7 +1349,7 @@ class Monitor:
         self.gpu_offset = getattr(self.rig, "gpu_offset", gpu_offset)
         self.pkg = PkgPower()
         self.hist = {"CPU": [], "GPU": []}
-        self.battery, self.battery_at = None, 0.0
+        self.extender, self.battery_at = None, None
 
     def sample(self, pkg_settle=0.3):
         rig = self.rig
@@ -1385,14 +1362,14 @@ class Monitor:
             rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
                     for i in (1, 2)]
         # 7 of the 13 EC bytes a sample would read, for values that barely ever change
-        if self.battery is None or time.monotonic() - self.battery_at >= BATTERY_EVERY:
-            self.battery = (battery_capacity(rig), battery_extender(rig))
+        if self.battery_at is None or time.monotonic() - self.battery_at >= BATTERY_EVERY:
+            self.extender = battery_extender(rig)
             self.battery_at = time.monotonic()
         return {"cpu": cpu, "gpu": gpu, "regs": regs, "rpms": rpms,
                 "manual": overrides_read(),
                 "ec57": rig.ec_read(CPU_TEMP)[0],
                 "power": power_state(pm_limit_values(), rig, self.pkg.watts(settle=pkg_settle),
-                                     self.battery)}
+                                     self.extender)}
 
     def lines(self, d, width, paint, live):
         return render(FANS, d["cpu"], d["gpu"], d["regs"], d["rpms"], self.hist, width,
@@ -1408,11 +1385,8 @@ def _power_json(p):
 
 
 def _battery_json(p):
-    cap = p["bat_cap"]
     return {"percent": p["bat_pct"], "status": p["bat_status"],
             "power_w": p["bat_w"], "cycles": p["bat_cycles"],
-            "design_wh": cap and round(cap[0], 2), "full_wh": cap and round(cap[1], 2),
-            "health_percent": cap and round(100.0 * cap[1] / cap[0], 1),
             "adaptive_extender": p["bat_extender"]}
 
 
@@ -1483,7 +1457,7 @@ def status_degraded(args):
 
     def sample_power():
         return power_state(pm_limit_values(), None, pkg.watts(),
-                           battery=(None, None))
+                           extender=None)
 
     if args.json:
         while True:
@@ -1896,13 +1870,8 @@ def _tui_battery_rows(p):
     into = (" · %.1f W in" % p["bat_w"] if p["bat_status"] == "Charging" and p["bat_w"] else "")
     rows = [("charge", ("battery", pct / 100.0, code),
              [("1", "%3d%%" % pct), ("90", " %s%s" % (p["bat_status"] or "?", into))])]
-    if p["bat_cap"]:
-        design, full = p["bat_cap"]
-        health = 100.0 * full / design
-        code = GREEN if health >= 80 else YELLOW if health >= 60 else RED
-        cycles = " · %d cycles" % p["bat_cycles"] if p["bat_cycles"] else ""
-        rows.append(("health", None, [("1;" + code, "%.0f%%" % health),
-                                      ("90", " %.1f / %.1f Wh%s" % (full, design, cycles))]))
+    if p["bat_cycles"]:
+        rows.append(("cycles", None, [("", "%d" % p["bat_cycles"])]))
     if p["bat_extender"]:
         rows.append(("limit", None, [(YELLOW, "adaptive extender on")]))
     return rows
@@ -4058,7 +4027,7 @@ def probe_win(args):
     ra = ryzenadj_exe()
     smi = shutil.which("nvidia-smi")
     driver = winrt._driver_source()
-    p = winrt.power_state(lim, None, None, None, None, read_mode())
+    p = winrt.power_state(lim, None, None, None, read_mode())
     bat = ("%d%% %s" % (p["bat_pct"], p["bat_status"]) if p["bat_pct"] is not None
            else None)
     data = {
@@ -4370,10 +4339,6 @@ def cmd_doctor(_args):
                     if setp != RESET_VALUE and setp >= 30 and not rpm:
                         line("WARN", "fan %s" % name,
                              "setpoint %d%% but rpm=%s (stall?)" % (setp, rpm))
-                cap = battery_capacity(rig)
-                if cap:
-                    line("OK", "battery health", "%.1f / %.1f Wh (%.0f%%)" % (
-                        cap[1], cap[0], 100.0 * cap[1] / cap[0]))
                 abe = battery_extender(rig)
                 line("OK" if abe is not None else "WARN", "battery extender",
                      "on" if abe else "off" if abe is not None else "unreadable")

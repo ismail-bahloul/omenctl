@@ -43,6 +43,10 @@ At the last sample in this notebook, the option was back on and `BFCC` was
 around **58.2 Wh**, or 82 % of design, with 139 cycles. The value moves with the
 option state and gauge calibration, not only with wear.
 
+That is why omenctl shows no battery health. It did up to 0.11.0, and with the BIOS
+option on it reported about 7 points of wear that were only the charge cap. It
+shows the cycle count and the state of the option instead.
+
 ## `SHEN`: the cap that holds
 
 The BIOS option *Adaptive Battery Extender* is exposed by the firmware as

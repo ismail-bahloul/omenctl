@@ -289,7 +289,7 @@ def degraded_status_test():
                      "PPT LIMIT SLOW": 28.0, "PPT LIMIT APU": 22.0,
                      "THM LIMIT CORE": 85.0},
               "pkg_w": 12.5, "bat_pct": 87, "bat_status": "Full", "bat_w": None,
-              "bat_wh": 61.0, "bat_cap": None, "bat_extender": None,
+              "bat_wh": 61.0, "bat_extender": None,
               "bat_cycles": None, "profile": "balanced"}
 
     class FakePkg:
@@ -304,7 +304,7 @@ def degraded_status_test():
     oc.model_supported = lambda: (False, "Other Laptop", "XXXX")
     oc.PkgPower = FakePkg
     oc.pm_limit_values = lambda: canned["ra"]
-    oc.power_state = lambda ra, rig, pkg_w, battery=None: canned
+    oc.power_state = lambda ra, rig, pkg_w, extender=None: canned
     oc.Monitor = boom
     try:
         out = io.StringIO()

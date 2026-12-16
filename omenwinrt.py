@@ -483,7 +483,7 @@ def bios_version():
 
 
 # ------------------------------------------------------------------ power --
-def power_state(ra, rig, pkg_w, cap, extender, mode):
+def power_state(ra, rig, pkg_w, extender, mode):
     st = _PowerStatus()
     ok = bool(_k32.GetSystemPowerStatus(ctypes.byref(st)))
     ac = bool(ok and st.ACLineStatus == 1)
@@ -499,7 +499,7 @@ def power_state(ra, rig, pkg_w, cap, extender, mode):
     return {"gov": "n/a", "fmax": None, "boost": boost, "ac": ac, "mode": mode,
             "dgpu": dgpu, "dpm": None, "ra": ra, "pkg_w": pkg_w,
             "bat_pct": pct, "bat_status": status, "bat_w": None, "bat_wh": None,
-            "bat_cap": cap, "bat_extender": extender, "bat_cycles": None,
+            "bat_extender": extender, "bat_cycles": None,
             "profile": None}
 
 
