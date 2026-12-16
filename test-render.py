@@ -20,7 +20,7 @@ POWER = {
            "PPT LIMIT APU": 22.0, "THM LIMIT CORE": 85.0},
     "bat_w": 18.0, "bat_status": "Full", "bat_wh": 59.2,
     "pkg_w": 18.0, "gov": "powersave", "fmax": 3200000, "boost": False,
-    "dgpu": "nvidia", "dpm": "auto", "bat_pct": 100,
+    "dgpu": "nvidia", "dgpu_state": "awake", "dpm": "auto", "bat_pct": 100,
     "bat_cycles": 133, "bat_extender": True,
     "ac": True, "mode": "quiet",
 }
@@ -379,6 +379,17 @@ def tui_test():
 
     labels = [r[0] for r in oc._tui_power_rows(POWER)]
     assert labels == ["cpu pkg", "cpu", "gpu"], labels
+    # the gpu row is the card's real state, not "a driver is bound"
+    for state, want in (("awake", "nvidia awake"), ("asleep", "nvidia asleep"), (None, "nvidia")):
+        p = dict(POWER, dgpu_state=state)
+        row = oc._tui_power_rows(p)[-1]
+        assert "".join(t for _, t in row[2]) == want + " · iGPU auto", row
+        assert (row[2][0][0] == oc.GREEN) == (state == "asleep"), row
+        text = "\n".join(oc.render_power(p, 8, lambda c, s: s, 58))
+        assert "dGPU %s · iGPU dpm auto" % want in text, text
+        assert oc._power_json(p)["dgpu_state"] == state
+    none = oc._tui_power_rows(dict(POWER, dgpu=None, dgpu_state=None))[-1]
+    assert none[2][0][1] == "none", none
     assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "cycles", "limit"]
     assert "limit" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_extender=False))]
     # no health figure anywhere: the BIOS charge cap would read as wear

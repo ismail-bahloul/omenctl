@@ -76,6 +76,14 @@ ignored as a whole:
 
 Run `sudo omenctl profile perf` (or your mode) to apply it.
 
+## Is the NVIDIA GPU asleep?
+
+The TUI, `status`, `doctor` and `probe` show `awake` or `asleep`, as the kernel
+reports it. Reading this never wakes the card, and the power modes leave a sleeping card
+alone. `sleep disabled` in `doctor` means that the system keeps it awake even when
+idle (`power/control` is `on`). omenctl does not change that setting: see
+[the dGPU notes](research/dgpu.md) for what it saves and what it costs.
+
 ## Fan curves
 
 `sudo omenctl curve cpu`, or `c` in the TUI:

@@ -385,7 +385,7 @@ def degraded_status_test():
     from types import SimpleNamespace
 
     canned = {"gov": "schedutil", "fmax": 4465000, "boost": True, "ac": True,
-              "mode": "auto", "dgpu": "nvidia", "dpm": None,
+              "mode": "auto", "dgpu": "nvidia", "dgpu_state": "asleep", "dpm": None,
               "ra": {"STAPM LIMIT": 28.0, "PPT LIMIT FAST": 36.0,
                      "PPT LIMIT SLOW": 28.0, "PPT LIMIT APU": 22.0,
                      "THM LIMIT CORE": 85.0},
@@ -415,6 +415,7 @@ def degraded_status_test():
         assert rc == 0, out.getvalue()
         assert data["fans"] == {}, data
         assert data["power"]["limits"]["STAPM LIMIT"] == 28.0, data
+        assert data["power"]["dgpu_state"] == "asleep", data
         assert data["mode"] == "auto" and data["source"] == "ac", data
 
         out = io.StringIO()
@@ -448,6 +449,7 @@ def probe_test():
         "/sys/class/dmi/id/bios_version": "F.30",
         "/sys/firmware/acpi/platform_profile": "balanced",
         "/sys/module/ec_sys/parameters/write_support": "Y",
+        "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status": "suspended",
     }.get(path, default)
     oc.power_supply = lambda kind: ("/sys/class/power_supply/BAT0"
                                     if kind == "Battery" else None)
@@ -460,12 +462,38 @@ def probe_test():
         assert rc == 0, text
         assert "fan control: no" in text, text
         assert "power:  yes" in text, text
+        assert "dgpu:   nvidia asleep (0000:01:00.0)" in text, text
         assert "verdict: power + monitoring" in text, text
     finally:
         (oc.model_supported, oc.pm_limit_values, oc.dgpu_pci,
          oc.dgpu_driver, oc.wifi_iface, oc.sysfs, oc.power_supply,
          oc.shutil.which) = old
     print("PASS  probe: unverified board -> fan no, power yes")
+
+
+def dgpu_state_test():
+    """The real state of the dGPU, and no nvidia-smi on a card that sleeps."""
+    old = (oc.dgpu_pci, oc.dgpu_driver, oc.sysfs)
+    env = os.environ.pop("OMENCTL_SKIP_NVIDIA", None)
+    status = [None]
+    oc.dgpu_pci, oc.dgpu_driver = (lambda: "0000:01:00.0"), (lambda: "nvidia")
+    oc.sysfs = lambda path, default=None: status[0]
+    try:
+        for status[0], state, ready in (
+                ("active", "awake", True), ("resuming", "awake", True),
+                ("suspended", "asleep", False), ("suspending", "asleep", False),
+                ("unsupported", None, True), (None, None, True)):
+            assert oc.dgpu_state() == state, status
+            assert oc.nvidia_ready() is ready, status
+        oc.dgpu_driver = lambda: "vfio-pci"
+        assert not oc.nvidia_ready()
+        oc.dgpu_pci = lambda: None
+        assert oc.dgpu_state() is None
+    finally:
+        oc.dgpu_pci, oc.dgpu_driver, oc.sysfs = old
+        if env is not None:
+            os.environ["OMENCTL_SKIP_NVIDIA"] = env
+    print("PASS  dGPU state: runtime PM, not the driver; a sleeping card is left alone")
 
 
 def main():
@@ -479,6 +507,7 @@ def main():
     capability_gate_test()
     degraded_status_test()
     probe_test()
+    dgpu_state_test()
     return 0
 
 

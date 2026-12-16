@@ -497,7 +497,7 @@ def power_state(ra, rig, pkg_w, extender, mode):
         boost = None
     dgpu = "nvidia" if shutil.which("nvidia-smi") else None
     return {"gov": "n/a", "fmax": None, "boost": boost, "ac": ac, "mode": mode,
-            "dgpu": dgpu, "dpm": None, "ra": ra, "pkg_w": pkg_w,
+            "dgpu": dgpu, "dgpu_state": None, "dpm": None, "ra": ra, "pkg_w": pkg_w,
             "bat_pct": pct, "bat_status": status, "bat_w": None, "bat_wh": None,
             "bat_extender": extender, "bat_cycles": None,
             "profile": None}

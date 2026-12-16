@@ -168,6 +168,23 @@ def dgpu_driver():
         return None
 
 
+def dgpu_state(pci=None):
+    """'awake' or 'asleep' from the kernel's runtime PM, or None if unknown. The
+    driver being bound says nothing about it. This file can be read at any time:
+    unlike nvidia-smi, it never wakes the card."""
+    pci = pci or dgpu_pci()
+    if not pci:
+        return None
+    return {"active": "awake", "resuming": "awake",
+            "suspended": "asleep", "suspending": "asleep"}.get(
+                sysfs("/sys/bus/pci/devices/%s/power/runtime_status" % pci))
+
+
+def dgpu_text(driver, state):
+    """The dGPU in a few words: 'nvidia asleep', 'nvidia' (state unknown), 'none'."""
+    return " ".join(x for x in (driver, state) if x) if driver else state or "none"
+
+
 def power_supply(kind):
     """The power_supply device of a given type (Battery, Mains), or None."""
     for dev in sorted(glob.glob("/sys/class/power_supply/*")):
@@ -1200,8 +1217,8 @@ def power_state(ra, rig, pkg_w, extender=None):
     power_now = read_int(bat + "power_now")
     return {"gov": gov, "fmax": fmax, "boost": boost_state() == "1", "ac": ac,
             "mode": read_mode(),
-            "dgpu": drv, "dpm": dpm, "ra": ra, "ra_live": pm_live_values(),
-            "pkg_w": pkg_w,
+            "dgpu": drv, "dgpu_state": dgpu_state(), "dpm": dpm, "ra": ra,
+            "ra_live": pm_live_values(), "pkg_w": pkg_w,
             "bat_pct": read_int(bat + "capacity"),
             "bat_status": sysfs(bat + "status"),
             "bat_w": power_now / 1e6 if power_now else None,
@@ -1251,8 +1268,10 @@ def render_power(p, bar_w, paint, width):
             lines.append(_row(kind.lower(), paint("90", "vdd %.1f/%g · soc %.1f/%g A" % (
                 live.get(kind + " VALUE VDD", 0), ra.get(kind + " LIMIT VDD", 0),
                 live.get(kind + " VALUE SOC", 0), ra.get(kind + " LIMIT SOC", 0))), paint))
-    d = {"nvidia": "nvidia (active)", "vfio-pci": "vfio-pci (off)"}.get(p["dgpu"], p["dgpu"])
-    lines.append(_row("gpu", "dGPU %s · iGPU dpm %s" % (d or "none", p["dpm"] or "?"), paint))
+    d = dgpu_text(p["dgpu"], p["dgpu_state"])
+    if p["dgpu_state"] == "asleep":
+        d = paint(GREEN, d)
+    lines.append(_row("gpu", "dGPU %s · iGPU dpm %s" % (d, p["dpm"] or "?"), paint))
     if p["bat_pct"] is not None:
         # on AC the sensor reads the power flowing INTO the battery (what btop/KDE
         # show), not what the machine draws -- the adapter reports nothing
@@ -1385,6 +1404,7 @@ def _power_json(p):
     return {"cpu_pkg_w": None if p["pkg_w"] is None else round(p["pkg_w"], 2),
             "governor": p["gov"], "max_mhz": p["fmax"] and p["fmax"] // 1000,
             "boost": p["boost"], "igpu_dpm": p["dpm"], "dgpu_driver": p["dgpu"],
+            "dgpu_state": p["dgpu_state"],
             "limits": {k: round(v, 1) for k, v in p["ra"].items()},
             "limits_live": {k: round(v, 1) for k, v in (p.get("ra_live") or {}).items()}}
 
@@ -1860,8 +1880,9 @@ def _tui_power_rows(p):
         rows.append(("tdc", None, [("90", "vdd %.1f/%g · soc %.1f/%g A" % (
             live.get("TDC VALUE VDD", 0), ra.get("TDC LIMIT VDD", 0),
             live.get("TDC VALUE SOC", 0), ra.get("TDC LIMIT SOC", 0)))]))
-    dgpu = {"nvidia": "nvidia (active)", "vfio-pci": "vfio-pci (off)"}.get(p["dgpu"], p["dgpu"])
-    rows.append(("gpu", None, [("", "%s · iGPU %s" % (dgpu or "none", p["dpm"] or "?"))]))
+    rows.append(("gpu", None, [
+        (GREEN if p["dgpu_state"] == "asleep" else "", dgpu_text(p["dgpu"], p["dgpu_state"])),
+        ("", " · iGPU %s" % (p["dpm"] or "?"))]))
     return rows
 
 
@@ -2936,11 +2957,7 @@ def nvidia_ready():
         return False
     if dgpu_driver() != "nvidia":
         return False
-    try:
-        with open("/sys/bus/pci/devices/%s/power/runtime_status" % dgpu_pci()) as f:
-            return f.read().strip() == "active"
-    except OSError:
-        return True
+    return dgpu_state() != "asleep"
 
 
 RYZENADJ_TO_PM = {
@@ -4133,6 +4150,7 @@ def cmd_probe(args):
         "ryzenadj": ryzenadj,
         "dgpu": driver,
         "dgpu_pci": pci,
+        "dgpu_state": dgpu_state(pci),
         "wifi": iface,
         "platform_profile": profile,
         "ec_sys": ec,
@@ -4161,7 +4179,8 @@ def cmd_probe(args):
         print("power:  partial (ryzenadj %s, PM table unreadable)" % ryzenadj)
     else:
         print("power:  no (need ryzen_smu and ryzenadj)")
-    print("dgpu:   %s%s" % (driver or "none", " (%s)" % pci if pci else ""))
+    print("dgpu:   %s%s" % (dgpu_text(driver, data["dgpu_state"]),
+                            " (%s)" % pci if pci else ""))
     print("wifi:   %s" % (iface or "none"))
     print("platform_profile: %s" % (profile or "not exposed"))
     print("ec_sys: %s" % (ec or "not loaded"))
@@ -4256,15 +4275,13 @@ def cmd_doctor(_args):
     if not pci:
         line("WARN", "dGPU", "no NVIDIA VGA/3D function found")
     else:
-        drv = dgpu_driver()
-        if drv == "nvidia":
-            smi = shutil.which("nvidia-smi")
-            line("OK" if smi else "WARN", "dGPU",
-                 "%s: nvidia%s" % (pci, "" if smi else " (nvidia-smi missing)"))
-        elif drv == "vfio-pci":
-            line("OK", "dGPU", "%s: vfio-pci (D3cold, ~6.7 W saved)" % pci)
-        else:
-            line("WARN", "dGPU", "%s: %s" % (pci, drv or "no driver"))
+        drv, state = dgpu_driver(), dgpu_state(pci)
+        text = "%s: %s" % (pci, dgpu_text(drv or "no driver", state))
+        if state == "awake" and sysfs("/sys/bus/pci/devices/%s/power/control" % pci) == "on":
+            text += ", sleep disabled"       # runtime PM is off: it stays awake when idle
+        smi = drv != "nvidia" or shutil.which("nvidia-smi")
+        line("OK" if drv in ("nvidia", "vfio-pci") and smi else "WARN", "dGPU",
+             text + ("" if smi else " (nvidia-smi missing)"))
 
     iface = wifi_iface()
     if not iface:
