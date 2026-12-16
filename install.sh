@@ -63,8 +63,9 @@ if systemctl enable --now omenctl.service; then
     echo "Stop it with: sudo systemctl stop omenctl   (fans return to the EC)"
 else
     systemctl disable --now omenctl.service >/dev/null 2>&1 || true
-    echo "omenctl installed, but the fan daemon is not available on this board."
-    echo "Power and monitoring still work: sudo omenctl probe / profile ..."
+    echo "omenctl installed. Power modes work now: sudo omenctl profile auto"
+    echo "The fans of this laptop are not calibrated yet, so they stay with HP's"
+    echo "firmware. To see whether omenctl can drive them: sudo omenctl calibrate"
 fi
 
 # Power persistence, on every board: re-apply the stored mode at boot and

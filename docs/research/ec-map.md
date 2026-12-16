@@ -40,7 +40,7 @@ printf '\050' | sudo dd of=/sys/kernel/debug/ec/ec0/io bs=1 seek=44 conv=notrunc
 |---|---|---|---|
 | `0x2C` / `0x2D` | u8 | CPU / GPU fan **setpoint**, % (`XSS`) | `nbfc status -a` reports the same value; `0x2E` / `0x2F` follow |
 | `0x2E` / `0x2F` | u8 | CPU / GPU fan **readback**, % (`XGS`) | follows `0x2C` / `0x2D` |
-| `0x34` / `0x35` | u8 | fan **set speed**, krpm (`SRP`) | `255` / `255` in every state: this board uses the percent form |
+| `0x34` / `0x35` | u8 | fan **set speed**, rpm/100 (`SRP`) | `255` / `255` in every state: this board uses the percent form |
 | `0x62` | u8 | manual fan control (`OMCC`): `0x06` on, `0x00` off | `0x00` with no writer, including during the 12 s and 135 s holds |
 | `0x63` | u8 | manual-mode countdown, seconds (`XFCD`) | `0` with no writer; `4` in an older sample |
 | `0x57` | u8 | CPU temperature, °C (`CPUT`) | equals `k10temp` `Tctl` within 1 °C over a 72 → 85 °C ramp |
@@ -112,10 +112,10 @@ tachometers.
 The same board exposes two forms of setpoint:
 
 - **`XSS`** (`0x2C` / `0x2D`), in percent. This is what omenctl writes.
-- **`SRP`** (`0x34` / `0x35`), in krpm. This is what OmenMon writes by default.
+- **`SRP`** (`0x34` / `0x35`), in rpm/100. This is what OmenMon writes by default.
 
 On this board, `SRP` reads `255` / `255` both while a writer holds the fans and
-after it lets go. In other words, the krpm form is unused here. `255` is the
+after it lets go. In other words, the rpm/100 form is unused here. `255` is the
 release value, on the form the writer owns, not on both at once.
 
 ### `OMCC` and `XFCD`: manual mode, not the `XSS` latch
@@ -243,7 +243,7 @@ its labels as hypotheses and checked them live on `88D2`:
 - `0x62` / `0x63` = `OMCC` / `XFCD`, two bytes and not one word;
 - `0x83`-`0x88` = the battery block, `0x87:0x88` = 12.738 V exactly;
 - `0xB7` = `GPTM`, a GPU temperature within 1-2 °C of `nvidia-smi`;
-- `0x2C` / `0x2D` in percent and `0x34` / `0x35` in krpm, with `255` as the
+- `0x2C` / `0x2D` in percent and `0x34` / `0x35` in rpm/100, with `255` as the
   release value on the form the writer owns.
 
 OmenMon does `SetLevels({255, 255})` then `SetManual(false)` on stop and on

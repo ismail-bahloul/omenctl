@@ -18,6 +18,7 @@ spec = importlib.util.spec_from_file_location("oc", os.path.join(HERE, "omenctl.
 oc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oc)
 
+oc.cpu_vendor = lambda: "AuthenticAMD"      # the CI runner may be an Intel
 CPU0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
 
 
@@ -82,6 +83,45 @@ def verify_test():
         oc.pm_limit_values, oc.sysfs, oc.read_int, \
             oc.igpu_dpm_path, oc.wifi_ps_state = old
     print("PASS  verify_profile: match, boost-off clamp, moved limit, WiFi")
+
+
+def other_cpu_test():
+    """No SMU on Intel: the profile must not ask for one, and boost is no_turbo.
+    "No cap" is the CPU's own maximum, not the 5800H's."""
+    old = (oc.cpu_vendor, oc.pm_limit_values, oc.sysfs, oc.read_int,
+           oc.igpu_dpm_path, oc.os.path.exists)
+    state = {CPU0 + "scaling_governor": "powersave",
+             CPU0 + "energy_performance_preference": "balance_power",
+             oc.NO_TURBO: "0"}
+    ints = {CPU0 + "scaling_max_freq": 5000000, CPU0 + "cpuinfo_max_freq": 5000000}
+    oc.cpu_vendor = lambda: "GenuineIntel"
+    oc.pm_limit_values = dict
+    oc.sysfs = lambda path, default=None: state.get(path, default)
+    oc.read_int = lambda path: ints.get(path)
+    oc.igpu_dpm_path = lambda: None
+    writes = []
+
+    class Recorder:
+        def write(self, path, value):
+            writes.append((path, value))
+    try:
+        assert oc.freq_cap(oc.PROFILES["ac"]) == 5000000
+        assert oc.freq_cap(oc.PROFILES["battery"]) == 2400000
+        assert oc.verify_profile("ac", True, None) == []
+        state[oc.NO_TURBO] = "1"
+        assert any("boost" in p for p in oc.verify_profile("ac", True, None))
+        oc.os.path.exists = lambda path: path == oc.NO_TURBO
+        oc.write_boost(Recorder(), True)
+        oc.write_boost(Recorder(), False)
+        assert writes == [(oc.NO_TURBO, "0"), (oc.NO_TURBO, "1")], writes
+        oc.cpu_vendor = lambda: "AuthenticAMD"
+        ints[CPU0 + "cpuinfo_max_freq"] = 4465261          # what the 5800H reports
+        assert oc.freq_cap(oc.PROFILES["perf"]) == 4465000
+        assert any("PM table" in p for p in oc.verify_profile("ac", True, None))
+    finally:
+        (oc.cpu_vendor, oc.pm_limit_values, oc.sysfs, oc.read_int,
+         oc.igpu_dpm_path, oc.os.path.exists) = old
+    print("PASS  other CPUs: no SMU on Intel, no_turbo, the CPU's own maximum clock")
 
 
 def target_test():
@@ -233,6 +273,7 @@ def probe_test():
 def main():
     expected_test()
     verify_test()
+    other_cpu_test()
     target_test()
     stored_mode_test()
     capability_gate_test()

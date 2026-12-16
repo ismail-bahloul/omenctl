@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax
-        run: python3 -m py_compile omenctl.py omenwinrt.py test-failpaths.py test-render.py test-profile.py test-windows.py test-winrt.py
+        run: python3 -m py_compile omenctl.py omenwinrt.py test-failpaths.py test-boards.py test-render.py test-profile.py test-windows.py test-winrt.py
       - name: Lint (pyflakes rules)
         run: |
           python3 -m pip install ruff
@@ -24,6 +24,8 @@ jobs:
           shellcheck -S warning install.sh uninstall.sh omenctl-run.sh omenctl-tui
       - name: Failure paths
         run: python3 test-failpaths.py
+      - name: Other boards and calibration (simulated EC)
+        run: python3 test-boards.py
       - name: Layout, theme and curve
         run: python3 test-render.py
       - name: Profile read-back

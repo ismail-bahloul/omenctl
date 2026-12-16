@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Omenctl -- fans and power for HP OMEN laptops. Fan control is board-gated;
-power profiles and monitoring are portable to other AMD OMEN boards.
+"""Omenctl -- fans and power for HP OMEN laptops. Fan control is verified on
+one board and calibrated on the others; power profiles are portable.
 
 Subcommands:
 
@@ -16,6 +16,8 @@ Subcommands:
     status   fans + power state: temps, setpoints, profile, limits (-w: live).
     doctor   read-only self-check: model, EC, SMU, dGPU, WiFi, units, fans.
     probe    read-only capability report: fan control, power, dGPU, WiFi.
+    calibrate  find out how another OMEN/Victus drives its fans (read-only
+             without --run), so the fan commands work there too.
     profile  apply a CPU/GPU power profile (ac|battery|perf|quiet|eco|auto|guard).
              The result is read back; a mismatch is retried once and exit 1.
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
@@ -68,7 +70,7 @@ except ImportError:          # Windows: no syslog; it becomes a no-op
     syslog = _NullSyslog()
 import time
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
@@ -121,6 +123,12 @@ def hwmon_dir(name):
         except OSError:
             continue
     return None
+
+
+def cpu_temp_path():
+    """The CPU package sensor: k10temp (AMD Tctl) or coretemp (Intel package)."""
+    d = hwmon_dir("k10temp") or hwmon_dir("coretemp")
+    return d + "/temp1_input" if d else None
 
 
 def read_int(path):
@@ -294,8 +302,7 @@ class Rig:
     def __init__(self, gpu_offset, writable=False):
         self.gpu_offset = gpu_offset
         self.hp = hwmon_dir("hp")
-        k10 = hwmon_dir("k10temp")
-        self.k10_path = k10 + "/temp1_input" if k10 else None
+        self.k10_path = cpu_temp_path()
         self.ec_flags = os.O_RDWR if writable else os.O_RDONLY
         self.ec = self.k10 = None
         self.open()
@@ -326,21 +333,223 @@ class Rig:
             raise OSError("EC not open")
         os.pwrite(self.ec, bytes([value]), off)
 
-    def temps(self):
-        """-> (cpu C, gpu C, setpoint/readback block 0x2C..0x2F). Raises OSError."""
-        cpu = None
+    def cpu_temp(self):
+        """The CPU's own sensor, or the EC's copy when hwmon has none."""
         if self.k10 is not None:
             try:
-                cpu = int(os.pread(self.k10, 16, 0)) / 1000.0
+                return int(os.pread(self.k10, 16, 0)) / 1000.0
             except (OSError, ValueError):
                 pass
-        if cpu is None:
-            cpu = float(self.ec_read(CPU_TEMP)[0])
+        return float(self.ec_read(CPU_TEMP)[0])
+
+    def temps(self):
+        """-> (cpu C, gpu C, setpoint/readback block 0x2C..0x2F). Raises OSError."""
+        cpu = self.cpu_temp()
         regs = self.ec_read(SET_CPU, 4)
         gpu = self.ec_read(GPU_TEMP)[0] + self.gpu_offset
         if len(regs) != 4:
             raise OSError("short EC read")
         return cpu, gpu, regs
+
+
+# ------------------------------------------------------------ other boards --
+# The 88D2 map above is measured. Other OMEN/Victus laptops share most of it, but
+# two things change from board to board: which setpoint pair drives the fans
+# (percent at 0x2C or rpm/100 at 0x34) and whether the EC wants manual mode on
+# first. `omenctl calibrate` finds both on the machine itself and stores the
+# answer; nothing is inferred from a board id. See docs/laptops.md.
+
+OMCC, XFCD = 0x62, 0x63         # manual fan mode, and its countdown in seconds
+MANUAL_ON, MANUAL_OFF = 0x06, 0x00
+MANUAL_HOLD = 120               # s -- then the EC takes the fans back by itself
+MANUAL_REFRESH = 20.0           # s -- how often the daemon renews the countdown
+TACHO = 0xB0                    # two u16 LE, rpm: CPU fan then GPU fan
+GPU_DIE = 0xB7                  # GPTM; reads 0 while the dGPU is powered down
+SETPOINTS = {"percent": 0x2C, "rpm": 0x34}      # XSS (%) and SRP (rpm/100)
+BOARD_FILE = "/etc/omenctl/board.json"          # what calibrate proved here
+MAP_IN_USE = "/run/omenctl/map.json"            # what the running daemon drives
+# The 2025 OMEN MAX lays its EC out differently, and writing these addresses there
+# corrupts the controller (OmenCore issue #60, via Ohman). Never written, even
+# by `reset --raw`.
+BLOCKED_BOARDS = ("8D41", "8D42", "8D87", "8D88")
+
+
+class FanMap:
+    """How one board's fans are driven: the setpoint form, whether manual mode
+    must be held, and the level (rpm/100) that stands for 100 %."""
+
+    def __init__(self, form, manual, ceiling=100):
+        self.form, self.manual, self.ceiling = form, manual, ceiling
+
+    def __str__(self):
+        base = SETPOINTS[self.form]
+        return "0x%02X/0x%02X %s%s" % (
+            base, base + 1, "in %" if self.form == "percent"
+            else "in rpm/100, max %d" % self.ceiling,
+            ", manual mode" if self.manual else "")
+
+    def as_dict(self):
+        return {"form": self.form, "manual": self.manual, "ceiling": self.ceiling}
+
+    @classmethod
+    def from_dict(cls, d):
+        """Strict: these values end up in EC writes. ValueError if any is off."""
+        if not isinstance(d, dict):
+            raise ValueError("not a fan map")
+        form, manual, ceiling = d.get("form"), d.get("manual"), d.get("ceiling")
+        if (form not in SETPOINTS or not isinstance(manual, bool)
+                or type(ceiling) is not int
+                or not (ceiling == 100 if form == "percent" else 40 <= ceiling <= 65)):
+            raise ValueError("not a fan map")
+        return cls(form, manual, ceiling)
+
+
+class MappedRig(Rig):
+    """A Rig for a calibrated board. Callers keep addressing the fans the 88D2
+    way (percent at SET_CPU / SET_GPU, 255 = released); this translates to the
+    registers the board really uses, and refuses any other register."""
+
+    READABLE = frozenset((CPU_TEMP, GPU_DIE, OMCC, XFCD, 0x2C, 0x2D, 0x2E, 0x2F,
+                          0x34, 0x35, 0xB0, 0xB1, 0xB2, 0xB3))
+    WRITABLE = frozenset((OMCC, XFCD, 0x2C, 0x2D, 0x34, 0x35))
+
+    def __init__(self, fmap, writable=False):
+        self.map = fmap
+        self.base = SETPOINTS[fmap.form]
+        self.sent = {}              # logical register -> (percent, byte written)
+        self.held_at = None         # when the manual countdown was last renewed
+        super().__init__(0.0, writable)
+
+    def raw_read(self, off, n=1):
+        if not self.READABLE.issuperset(range(off, off + n)):
+            raise OSError("EC 0x%02X is not mapped on this board" % off)
+        data = super().ec_read(off, n)
+        if len(data) != n:
+            raise OSError("short EC read")
+        return data
+
+    def raw_write(self, off, value):
+        if off not in self.WRITABLE:
+            raise OSError("EC 0x%02X is not writable on this board" % off)
+        super().ec_write(off, value)
+
+    def rpm(self):
+        data = self.raw_read(TACHO, 4)
+        return (int.from_bytes(data[:2], "little"), int.from_bytes(data[2:], "little"))
+
+    def _decode(self, reg, value):
+        if value == RESET_VALUE:
+            return RESET_VALUE
+        percent, byte = self.sent.get(reg, (None, None))
+        if byte == value:           # several percents share one rpm/100 level
+            return percent
+        return min(100, round(100.0 * value / self.map.ceiling))
+
+    def block(self):
+        """The four bytes the 88D2 has at 0x2C..0x2F: setpoints, then readbacks."""
+        if self.map.manual and self.raw_read(OMCC)[0] != MANUAL_ON:
+            sets = [RESET_VALUE, RESET_VALUE]        # nobody holds the fans
+        else:
+            raw = self.raw_read(self.base, 2)
+            sets = [self._decode(SET_CPU + i, raw[i]) for i in (0, 1)]
+        if self.map.form == "percent":
+            back = [min(100, v) for v in self.raw_read(0x2E, 2)]
+        else:
+            back = [min(100, round(v / float(self.map.ceiling))) for v in self.rpm()]
+        return bytes(sets + back)
+
+    def ec_read(self, off, n=1):
+        if SET_CPU <= off and off + n <= SET_CPU + 4:
+            return self.block()[off - SET_CPU:off - SET_CPU + n]
+        return self.raw_read(off, n)
+
+    def _hold(self):
+        self.raw_write(XFCD, MANUAL_HOLD)
+        self.held_at = time.monotonic()
+
+    def ec_write(self, off, value):
+        if off not in (SET_CPU, SET_GPU):
+            raise OSError("EC 0x%02X is not a fan setpoint" % off)
+        reg = self.base + off - SET_CPU
+        if value == RESET_VALUE:
+            self.raw_write(reg, RESET_VALUE)
+            if self.map.manual:
+                self.raw_write(OMCC, MANUAL_OFF)
+            self.sent.clear()
+            self.held_at = None
+            return
+        byte = max(0, min(self.map.ceiling, round(value * self.map.ceiling / 100.0)))
+        if self.map.manual:
+            # countdown first: manual mode must never be on without its timeout
+            self._hold()
+            self.raw_write(OMCC, MANUAL_ON)
+        self.raw_write(reg, byte)
+        self.sent[off] = (value, byte)
+
+    def temps(self):
+        if self.held_at is not None and time.monotonic() - self.held_at >= MANUAL_REFRESH:
+            self._hold()
+        cpu = self.cpu_temp()
+        # a powered-down dGPU reads 0: its fan then follows the CPU
+        gpu = float(self.raw_read(GPU_DIE)[0]) or cpu
+        return cpu, gpu, self.block()
+
+
+def board_calibration(board=None):
+    """The FanMap `omenctl calibrate` proved on this machine, or None. It only
+    counts for the exact board and BIOS it was measured on."""
+    if IS_WIN:
+        return None
+    try:
+        with open(BOARD_FILE) as f:
+            data = json.load(f)
+        if (data["board"] != (board or model_info()[1]) or data["bios"] != bios_version()
+                or data["board"] in BLOCKED_BOARDS):
+            return None
+        return FanMap.from_dict(data["fans"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def open_rig(gpu_offset, writable=False):
+    """The Rig for this machine: the measured 88D2 one, or a calibrated map."""
+    fmap = None if model_verified() else board_calibration()
+    return Rig(gpu_offset, writable=writable) if fmap is None \
+        else MappedRig(fmap, writable=writable)
+
+
+def open_release_rig():
+    """The Rig whose latch `reset --raw` must release, or None when there is
+    nothing of ours to release. In order: the map the daemon recorded before its
+    first write (it outlives a deleted calibration), the measured board, the
+    calibration. An unreadable DMI still gets the 255s: that is the emergency
+    case. A board that is readable and is none of these was never driven by
+    omenctl, so its EC is left alone."""
+    board = model_info()[1]
+    if board in BLOCKED_BOARDS:
+        return None
+    fmap = None
+    if not IS_WIN:
+        with contextlib.suppress(OSError, ValueError):
+            with open(MAP_IN_USE) as f:
+                fmap = FanMap.from_dict(json.load(f))
+    if fmap is not None:
+        return MappedRig(fmap, writable=True)
+    if board and not model_supported()[0]:
+        return None
+    return open_rig(0, writable=True)
+
+
+def record_map_in_use(rig):
+    """Tell `reset --raw` which registers the daemon drives (see above)."""
+    fmap = getattr(rig, "map", None)
+    if fmap is None:
+        with contextlib.suppress(OSError):
+            os.unlink(MAP_IN_USE)
+        return
+    os.makedirs(os.path.dirname(MAP_IN_USE), exist_ok=True)
+    with open(MAP_IN_USE, "w") as f:
+        json.dump(fmap.as_dict(), f)
 
 
 if IS_WIN:
@@ -542,6 +751,22 @@ def release_latch(rig):
     return ok
 
 
+def release_now():
+    """Write the 255s once, on the registers this machine really uses."""
+    try:
+        rig = open_release_rig()
+        if rig is None:
+            print("reset: omenctl does not drive the fans of this board; "
+                  "the EC was not touched")
+            return 0
+    except OSError as e:
+        print("reset: cannot open EC: %s" % e)
+        return 1
+    ok = release_latch(rig)
+    rig.close()
+    return 0 if ok else 1
+
+
 def cmd_reset(args):
     """Hand the fans to the EC. By hand this must STICK, so a running daemon is
     stopped first (it would rewrite the setpoints within a second); the unit's
@@ -551,28 +776,14 @@ def cmd_reset(args):
             if not winrt.stop_daemon():
                 print("reset: could not stop the daemon; try `omenctl stop` first")
                 return 1
-        try:
-            rig = Rig(0, writable=True)
-        except OSError as e:
-            print("reset: cannot open EC: %s" % e)
-            return 1
-        ok = release_latch(rig)
-        rig.close()
-        return 0 if ok else 1
+        return release_now()
     if not getattr(args, "raw", False) and subprocess.run(
             ["systemctl", "is-active", "--quiet", "omenctl"]).returncode == 0:
         rc = subprocess.run(["systemctl", "stop", "omenctl"]).returncode
         print("stopped omenctl: fans are on the EC's own curve "
               "(systemctl start omenctl to take them back)")
         return rc
-    try:
-        rig = Rig(0, writable=True)
-    except OSError as e:
-        print("reset: cannot open EC: %s" % e)
-        return 1
-    ok = release_latch(rig)
-    rig.close()
-    return 0 if ok else 1
+    return release_now()
 
 
 SPARK = "▁▂▃▄▅▆▇█"
@@ -994,7 +1205,7 @@ def power_state(ra, rig, pkg_w, battery=None):
             break
     bat = (power_supply("Battery") or "/sys/class/power_supply/BAT0") + "/"
     power_now = read_int(bat + "power_now")
-    return {"gov": gov, "fmax": fmax, "boost": sysfs(BOOST) == "1", "ac": ac,
+    return {"gov": gov, "fmax": fmax, "boost": boost_state() == "1", "ac": ac,
             "mode": read_mode(),
             "dgpu": drv, "dpm": dpm, "ra": ra, "ra_live": pm_live_values(),
             "pkg_w": pkg_w,
@@ -1108,7 +1319,7 @@ def render(fans, cpu, gpu, regs, rpms, hist, width, paint, gpu_offset, ec57, pow
         gauge = _temp_gauge(temp, peak, room, paint) if room >= 8 else ""
         lines.append("  " + head + fan + (("  " + gauge) if gauge else ""))
     lines += render_power(power, bar_w, paint, width)
-    foot = "ec57=%d ec49=%d (+%g)" % (ec57, gpu - gpu_offset, gpu_offset)
+    foot = "ec57=%d gpu=%d (+%g)" % (ec57, gpu - gpu_offset, gpu_offset)
     lines += ["", paint("90", "  " + (foot + " · Ctrl-C to quit" if live else foot))]
     return lines
 
@@ -1153,8 +1364,8 @@ class Monitor:
     text view, the JSON output and the TUI."""
 
     def __init__(self, gpu_offset):
-        self.gpu_offset = gpu_offset
-        self.rig = Rig(gpu_offset)
+        self.rig = open_rig(gpu_offset)
+        self.gpu_offset = getattr(self.rig, "gpu_offset", gpu_offset)
         self.pkg = PkgPower()
         self.hist = {"CPU": [], "GPU": []}
         self.battery, self.battery_at = None, 0.0
@@ -1957,7 +2168,7 @@ def tui_main(stdscr, args):
                 info_card(y, left_w, ch, w - left_w, "Battery", GREEN, battery_rows)
         if debug:
             ra = d["power"]["ra"]
-            put(h - 3, 2, "ec57=%d ec49=%d (+%g) · slow %g fast %g apu %g W tctl %g °C" % (
+            put(h - 3, 2, "ec57=%d gpu=%d (+%g) · slow %g fast %g apu %g W tctl %g °C" % (
                 d["ec57"], d["gpu"] - mon.gpu_offset, mon.gpu_offset, ra.get("PPT LIMIT SLOW", 0),
                 ra.get("PPT LIMIT FAST", 0), ra.get("PPT LIMIT APU", 0),
                 ra.get("THM LIMIT CORE", 0)), attr("90"))
@@ -2486,6 +2697,8 @@ PROFILES = {
 }
 BOOT_SEEN = "/run/omenctl.boot-seen"
 BOOST = "/sys/devices/system/cpu/cpufreq/boost"
+NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"     # Intel: inverted
+FMAX_UNCAPPED = 4465000     # the 5800H's maximum: "no cap" in the profiles below
 MODE_FILE = "/var/lib/omenctl/mode"       # the user's choice: auto|quiet|eco|perf
 MODES = ("auto", "quiet", "eco", "perf")
 APPLY_LOCK = "/run/omenctl-profile.lock"    # serialises concurrent profile applies
@@ -2562,6 +2775,43 @@ def igpu_dpm_path():
         if os.path.exists(dev + "/pp_dpm_fclk"):
             return dev + "/power_dpm_force_performance_level"
     return None
+
+
+def cpu_vendor():
+    for line in (sysfs("/proc/cpuinfo") or "").splitlines():
+        if line.startswith("vendor_id"):
+            return line.partition(":")[2].strip()
+    return ""
+
+
+def has_smu():
+    """The watt limits go through AMD's SMU. On Intel the profiles still set the
+    governor, EPP, clocks, boost and GPU; the package limits stay the firmware's."""
+    return cpu_vendor() != "GenuineIntel"
+
+
+def boost_state():
+    """'1' / '0' whatever the driver calls it, or None."""
+    state = sysfs(BOOST)
+    if state is None:
+        turbo_off = sysfs(NO_TURBO)
+        state = {"0": "1", "1": "0"}.get(turbo_off)
+    return state
+
+
+def write_boost(ops, on):
+    if not os.path.exists(BOOST) and os.path.exists(NO_TURBO):
+        return ops.write(NO_TURBO, "0" if on else "1")
+    return ops.write(BOOST, "1" if on else "0")
+
+
+def freq_cap(p):
+    """The profile's clock cap. "No cap" is this CPU's own maximum, so a faster
+    chip than the 5800H is not held back (nor a slower one reported as failed)."""
+    hw = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    if p["fmax"] >= FMAX_UNCAPPED and hw and abs(hw - p["fmax"]) > 1000:
+        return hw
+    return p["fmax"]
 
 
 def nvidia_ready():
@@ -2676,7 +2926,7 @@ def verify_profile(name, boost, iface):
     The tolerance covers the SMU's float rounding (~1 W).
     """
     p = PROFILES[name]
-    problems = limit_problems(p, pm_limit_values())
+    problems = limit_problems(p, pm_limit_values()) if has_smu() else []
 
     cpu0 = "/sys/devices/system/cpu/cpu0/cpufreq/"
     gov = sysfs(cpu0 + "scaling_governor")
@@ -2684,6 +2934,8 @@ def verify_profile(name, boost, iface):
         problems.append("governor %s != %s" % (gov, p["gov"]))
     fmax = read_int(cpu0 + "scaling_max_freq")
     allowed = [p["fmax"]]
+    if boost and boost_state() == "1":
+        allowed.append(freq_cap(p))
     if not boost:
         # boost off clamps scaling_max_freq (and cpuinfo_max_freq) back to the
         # base clock; that is the intended state, not a failed write.
@@ -2697,8 +2949,8 @@ def verify_profile(name, boost, iface):
     if epp != p["epp"]:
         problems.append("epp %s != %s" % (epp, p["epp"]))
     want_boost = "1" if boost else "0"
-    if sysfs(BOOST) != want_boost:
-        problems.append("boost %s != %s" % (sysfs(BOOST), want_boost))
+    if boost_state() != want_boost:
+        problems.append("boost %s != %s" % (boost_state(), want_boost))
 
     path = igpu_dpm_path()
     if path and sysfs(path) != p["igpu_dpm"]:
@@ -2721,9 +2973,9 @@ def apply_profile(name, ops, boost=True):
     problems = []
     for attempt in (1, 2):
         # boost first, so the freq cap below is not clamped under it
-        ops.write(BOOST, "1" if boost else "0")
+        write_boost(ops, boost)
         for f, v in (("scaling_governor", p["gov"]),
-                     ("scaling_max_freq", p["fmax"]),
+                     ("scaling_max_freq", freq_cap(p)),
                      ("energy_performance_preference", p["epp"])):
             paths = glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/" + f)
             if ops.dry:
@@ -2732,7 +2984,7 @@ def apply_profile(name, ops, boost=True):
                 for path in paths:
                     ops.write(path, v)
         ryzenadj = shutil.which("ryzenadj") or "/usr/bin/ryzenadj"
-        if ops.run([ryzenadj] + p["ryzenadj"]) != 0:
+        if has_smu() and ops.run([ryzenadj] + p["ryzenadj"]) != 0:
             plog("WARN: ryzenadj %s failed" % name)
         if nvidia_ready():
             for args in p["nvidia"]:
@@ -2760,7 +3012,8 @@ def apply_profile(name, ops, boost=True):
             plog("WARN: %s not fully applied (%s); retrying once"
                  % (name, "; ".join(problems)))
 
-    print(">>> %s: %s" % (name.upper(), p["label"]))
+    print(">>> %s: %s" % (name.upper(), p["label"] if has_smu() else
+                          "clocks, boost and GPU (CPU watt limits: AMD only)"))
     if problems:
         plog("WARN: %s verify failed: %s" % (name, "; ".join(problems)))
         print("!!! %s: not fully applied (%s)"
@@ -3065,7 +3318,7 @@ def cmd_boost(args):
         fmax, actual = None, bool(cur and cur[0])
     else:
         fmax = read_int("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-        actual = sysfs(BOOST) == "1"
+        actual = boost_state() == "1"
     print("boost %s (mode: %s) · max %s GHz"
           % ("on" if actual else "off", mode,
              "%.2f" % (fmax / 1e6) if fmax else "?"))
@@ -3294,7 +3547,8 @@ def cmd_run(args):
             return 1
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    rig = Rig(args.gpu_offset, writable=True)
+    rig = open_rig(args.gpu_offset, writable=True)
+    record_map_in_use(rig)          # before the first write
     load_curve_file()
     fans = FANS
     curve_stamp = curve_mtime()
@@ -3325,8 +3579,8 @@ def cmd_run(args):
         os.unlink(FAN_OVERRIDE)               # a fresh start is always on the curve
     except OSError:
         pass
-    print("run: owning setpoints 0x2C/0x2D (contract: 255 on exit + watchdog)",
-          flush=True)
+    print("run: owning setpoints %s (contract: 255 on exit + watchdog)"
+          % getattr(rig, "map", "0x2C/0x2D"), flush=True)
 
     while not stop:
         try:
@@ -3493,16 +3747,46 @@ def model_info():
             sysfs(root + "/board_name", ""))
 
 
-def model_supported():
+def bios_version():
+    if IS_WIN:
+        return winrt.bios_version() or ""
+    root = os.environ.get("OMENCTL_DMI_DIR", "/sys/class/dmi/id")
+    return sysfs(root + "/bios_version", "")
+
+
+def model_verified():
+    """True on the board the EC map in this file was measured on."""
     product, board = model_info()
-    return (product.startswith(SUPPORTED_PRODUCT) and board in SUPPORTED_BOARDS,
+    return product.startswith(SUPPORTED_PRODUCT) and board in SUPPORTED_BOARDS
+
+
+def model_supported():
+    """-> (fan control available, product, board): measured in this repo, or
+    calibrated on this very machine."""
+    product, board = model_info()
+    return (model_verified() or board_calibration(board) is not None,
             product, board)
 
 
+def fan_support():
+    """One line for `probe`: where fan control stands on this machine."""
+    board = model_info()[1]
+    if model_verified():
+        return "yes (verified %s)" % board
+    fmap = board_calibration(board)
+    if fmap:
+        return "yes (calibrated on this machine: %s)" % fmap
+    if board in BLOCKED_BOARDS:
+        return "no (this EC must not be written; see docs/laptops.md)"
+    if IS_WIN:
+        return "no (board not verified; fan commands are disabled)"
+    return "no (not calibrated yet; see `sudo omenctl calibrate`)"
+
+
 def command_needs_fan_board(args):
-    """Fan commands write the EC map measured on this model only. `reset --raw`
-    is the emergency latch release: it must write the 255s even when the DMI is
-    unreadable (e.g. after a flash experiment)."""
+    """Fan commands need a verified or calibrated board. `reset --raw` is the
+    emergency latch release and skips this gate: it must write the 255s even when
+    the DMI is unreadable. It picks its own registers (open_release_rig)."""
     if args.cmd == "reset" and getattr(args, "raw", False):
         return False
     return args.cmd in FAN_COMMANDS
@@ -3518,17 +3802,21 @@ def check_fan_board(cmd):
     ok, product, board = model_supported()
     if ok:
         return
-    tail = ("run `omenctl doctor` and `omenctl probe --json` and open an "
-            "issue with both outputs." if IS_WIN else
-            "run `sudo omenctl probe` and open an issue with its output plus:\n"
-            "  cat /sys/class/dmi/id/{product_name,board_name,bios_version}")
+    if board in BLOCKED_BOARDS:
+        tail = ("This model lays its EC out differently and writing it is unsafe, "
+                "so fan control stays off.")
+    elif IS_WIN:
+        tail = ("To report this board, run `omenctl doctor` and `omenctl probe "
+                "--json` and open an issue with both outputs.")
+    else:
+        tail = ("To enable the fans here, run `sudo omenctl calibrate`: it only "
+                "reads, and says whether this laptop can be calibrated.")
     sys.exit(
-        "omenctl: `%s` needs a verified fan board. The EC fan map was measured "
-        "only on the %s*xxx (board %s).\n"
+        "omenctl: `%s` needs a verified or calibrated fan board. The built-in EC "
+        "map was measured on the %s*xxx (board %s).\n"
         "  this machine: product=%r board=%r\n"
         "Power and monitoring still work: `sudo omenctl profile ...`, "
-        "`sudo omenctl boost ...`, `sudo omenctl probe`.\n"
-        "To report this board, %s"
+        "`sudo omenctl boost ...`, `sudo omenctl probe`.\n%s"
         % (cmd, SUPPORTED_PRODUCT, "/".join(SUPPORTED_BOARDS), product, board, tail))
 
 
@@ -3571,9 +3859,7 @@ def probe_win(args):
     print("model:  %s" % data["model"])
     print("board:  %s" % data["board"])
     print("bios:   %s" % data["bios"])
-    print("fan control: %s" % (
-        "yes (verified %s)" % data["board"] if fan_ok
-        else "no (board not verified; fan commands are disabled)"))
+    print("fan control: %s" % fan_support())
     print("power:  %s" % (
         "yes (SMU limits via %s)" % ra if data["power"]
         else "no (need ryzenadj.exe and a readable PM table)"))
@@ -3628,6 +3914,8 @@ def cmd_probe(args):
     data["verdict"] = (
         "full (fans + power)" if data["fan_control"] and data["power"]
         else "power + monitoring" if data["power"]
+        else "fans + clocks" if data["fan_control"] and not has_smu()
+        else "clocks + monitoring" if not has_smu()
         else "monitoring only")
     if args.json:
         print(json.dumps(data, sort_keys=True))
@@ -3635,10 +3923,10 @@ def cmd_probe(args):
     print("model:  %s" % data["model"])
     print("board:  %s" % data["board"])
     print("bios:   %s" % data["bios"])
-    print("fan control: %s" % (
-        "yes (verified %s)" % data["board"] if fan_ok
-        else "no (board not verified; fan commands are disabled)"))
-    if data["power"]:
+    print("fan control: %s" % fan_support())
+    if not has_smu():
+        print("power:  partial (Intel: clocks, boost and GPU, no CPU watt limits)")
+    elif data["power"]:
         print("power:  yes (ryzen_smu + %s)" % ryzenadj)
     elif data["ryzen_smu"]:
         print("power:  partial (PM table readable, ryzenadj missing)")
@@ -3654,11 +3942,10 @@ def cmd_probe(args):
         print("battery: %s %s%% %s" % (
             bat, read_int(bat + "/capacity"), sysfs(bat + "/status", "?")))
     print("verdict: %s" % data["verdict"])
-    if not fan_ok:
+    if not fan_ok and board not in BLOCKED_BOARDS:
         print()
-        print("fan control is board-gated; run `sudo omenctl probe --json` and "
-              "open an issue with it plus:")
-        print("  cat /sys/class/dmi/id/{product_name,board_name,bios_version}")
+        print("next: `sudo omenctl calibrate` checks, read-only, whether the fans "
+              "of this laptop can be driven.")
     return 0
 
 
@@ -3686,7 +3973,8 @@ def cmd_doctor(_args):
     fan_ok, product, board = model_supported()
     line("OK" if fan_ok else "WARN", "model",
          "%s / %s%s" % (product or "?", board or "?",
-                        "" if fan_ok else " (power-only; fan control not verified)"))
+                        "" if model_verified() else " (calibrated here)" if fan_ok
+                        else " (power-only; fan control not calibrated)"))
     bios = sysfs("/sys/class/dmi/id/bios_version", "?")
     line("OK" if bios != "?" else "WARN", "bios", bios)
 
@@ -3728,11 +4016,14 @@ def cmd_doctor(_args):
                 lim.get("TDC LIMIT VDD", 0), live.get("EDC VALUE VDD", 0),
                 lim.get("EDC LIMIT VDD", 0)))
     else:
-        line("FAIL", "ryzen_smu", "PM table unreadable (%s)" % PM_TABLE)
+        line("FAIL" if has_smu() else "WARN", "ryzen_smu",
+             "PM table unreadable (%s)" % PM_TABLE if has_smu()
+             else "Intel CPU: the watt limits stay with the firmware")
 
     found = shutil.which("ryzenadj")
-    line("OK" if found else "FAIL", "ryzenadj",
-         found or "missing (the SMU limits cannot be written)")
+    if has_smu():
+        line("OK" if found else "FAIL", "ryzenadj",
+             found or "missing (the SMU limits cannot be written)")
 
     pci = dgpu_pci()
     if not pci:
@@ -3830,7 +4121,7 @@ def cmd_doctor(_args):
                  "%.0f C" % (tctl / 1000.0) if tctl is not None else "?"))
     else:
         try:
-            rig = Rig(0)
+            rig = open_rig(0)
             try:
                 cpu, gpu, regs = rig.temps()
                 rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
@@ -3860,6 +4151,298 @@ def cmd_doctor(_args):
     print()
     print("doctor: %d failure(s), %d warning(s)" % (fails, warns))
     return 1 if fails else 0
+
+
+# -------------------------------------------------------------- calibrate --
+# Fan support for a board nobody measured, in two steps. The first only reads: it
+# holds the EC map against the kernel's own sensors. The second drives the fans,
+# always faster than they already turn, and keeps the one setpoint form that both
+# moves them and lets go of them. Nothing is stored unless every check passed.
+
+CAL_FORMS = (FanMap("percent", False), FanMap("rpm", True, 50),
+             FanMap("percent", True))
+CAL_SETTLE = 6.0        # s -- a fan reaches its new speed
+CAL_RELEASE = 40        # s -- the EC is given this long to slow the fans again
+CAL_RISE = 400          # rpm -- a change that is not sensor noise
+CAL_MAX_REST = 3500     # rpm -- above this there is no room to see a rise
+CAL_MAX_TEMP = 75.0     # C
+
+
+def gpu_reference():
+    """GPU temperature from the NVIDIA driver (this wakes the card), or None."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu",
+                              "--format=csv,noheader,nounits"], capture_output=True,
+                             text=True, timeout=20).stdout
+        return float(out.split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def map_evidence(rig):
+    """One sample of the EC next to the kernel's view of the same things."""
+    hp, cpu = hwmon_dir("hp"), cpu_temp_path()
+    cpu_ref = read_int(cpu) if cpu else None
+    ev = {"cpu_ref": cpu_ref and cpu_ref / 1000.0,
+          "rpm_ref": [read_int(hp + "/fan%d_input" % i) if hp else None for i in (1, 2)],
+          "gpu_ref": gpu_reference()}
+    ev["cpu"], ev["gpu"] = rig.raw_read(CPU_TEMP)[0], rig.raw_read(GPU_DIE)[0]
+    ev["rpm"], ev["omcc"] = list(rig.rpm()), rig.raw_read(OMCC)[0]
+    ev["percent"], ev["speed"] = list(rig.raw_read(0x2C, 4)), list(rig.raw_read(0x34, 2))
+    return ev
+
+
+def map_problems(ev):
+    """Why this EC does not match the map ([] = it does). Pure."""
+    out = []
+    if ev["omcc"] not in (MANUAL_ON, MANUAL_OFF):
+        out.append("0x62 reads 0x%02X, which is not a fan-control state" % ev["omcc"])
+    if ev["cpu_ref"] is None:
+        out.append("no k10temp or coretemp sensor to check the CPU temperature against")
+    elif abs(ev["cpu"] - ev["cpu_ref"]) > 12:
+        out.append("0x57 reads %d C but the CPU itself reads %.0f C"
+                   % (ev["cpu"], ev["cpu_ref"]))
+    if ev["gpu_ref"] is None:
+        out.append("no GPU temperature from nvidia-smi to check 0xB7 against")
+    elif abs(ev["gpu"] - ev["gpu_ref"]) > 10:
+        out.append("0xB7 reads %d C but the GPU itself reads %.0f C"
+                   % (ev["gpu"], ev["gpu_ref"]))
+    for name, got, ref in zip(("CPU", "GPU"), ev["rpm"], ev["rpm_ref"]):
+        if ref is None:
+            out.append("the kernel reports no %s fan speed (hp-wmi)" % name)
+        elif not ref:
+            out.append("the %s fan is stopped: warm the laptop up a little and "
+                       "try again" % name)
+        elif abs(got - ref) > max(250, ref * 0.12):
+            out.append("the EC says %d rpm for the %s fan, the kernel %d"
+                       % (got, name, ref))
+    for off, v in zip((0x2C, 0x2D, 0x2E, 0x2F, 0x34, 0x35), ev["percent"] + ev["speed"]):
+        if v > 100 and v != RESET_VALUE:
+            out.append("0x%02X reads %d, which is not a fan setpoint" % (off, v))
+    return out
+
+
+def prove_map(rig, tries=3):
+    """-> (evidence, problems). Asked again on a mismatch: the two sides are not
+    sampled at the same instant and the fans may be changing speed."""
+    for n in range(tries):
+        if n:
+            time.sleep(2)
+        ev = map_evidence(rig)
+        problems = map_problems(ev)
+        if not problems:
+            break
+    return ev, problems
+
+
+def _percent_for(fmap, level):
+    """The percentage that asks `fmap` for `level` (a % or an rpm/100)."""
+    return round(100.0 * level / fmap.ceiling)
+
+
+def try_form(fmap):
+    """Drive the fans through one setpoint form. -> (FanMap or None, what
+    happened). Raises RuntimeError when the fans did not come back as expected:
+    then no other form must be tried either."""
+    rig = MappedRig(fmap, writable=True)
+    moved, wrong = False, None
+    try:
+        rest = rig.rpm()
+        try:
+            # the CPU fan first, the other only a little above its resting speed
+            # (never below it): this tells a swapped pair from a working one
+            if fmap.form == "percent":
+                half, fast = max(50, min(80, rest[1] // 50 + 5)), 85
+            else:
+                half = _percent_for(fmap, max(30, rest[1] // 100 + 2))
+                fast = _percent_for(fmap, 50)
+            rig.ec_write(SET_GPU, half)
+            rig.ec_write(SET_CPU, fast)
+            time.sleep(CAL_SETTLE)
+            first = rig.rpm()
+            moved = any(b - a >= CAL_RISE for a, b in zip(rest, first))
+            if not moved:
+                return None, "no effect on the fans"
+            top = first
+            if first[0] - rest[0] < CAL_RISE or first[1] > first[0] + CAL_RISE:
+                wrong = "moves the wrong fan (%d/%d -> %d/%d rpm)" % (rest + first)
+            else:
+                rig.ec_write(SET_GPU, fast)
+                time.sleep(CAL_SETTLE)
+                top = rig.rpm()
+                if top[1] - rest[1] < CAL_RISE:
+                    wrong = "the GPU fan does not follow (%d -> %d rpm)" % (rest[1], top[1])
+            if fmap.form == "rpm" and not wrong:
+                # 100 % is what the fans reach when asked for more than they have
+                rig.map = FanMap("rpm", fmap.manual, 65)
+                for reg in (SET_CPU, SET_GPU):
+                    rig.ec_write(reg, 100)
+                time.sleep(CAL_SETTLE)
+                top = tuple(max(a, b) for a, b in zip(top, rig.rpm()))
+                fmap = FanMap("rpm", fmap.manual, max(50, min(65, round(max(top) / 100.0))))
+        finally:
+            # always the release value, never the bytes found at the start: those
+            # can be a low speed, and writing it back would latch the fans there
+            # (interrupted run, or a fan too slow to count as moved)
+            for reg in (SET_CPU, SET_GPU):
+                rig.ec_write(reg, RESET_VALUE)
+        # whatever was learned, the fans must come back: every fan that sped up
+        # has to slow down again, on the EC's own curve
+        for _ in range(CAL_RELEASE):
+            time.sleep(1)
+            now = rig.rpm()
+            if all(b < a - CAL_RISE / 2 for r, a, b in zip(rest, top, now)
+                   if a - r >= CAL_RISE):
+                break
+        else:
+            raise RuntimeError("the EC did not take the fans back (%d/%d rpm)" % now)
+        time.sleep(CAL_SETTLE)
+        now = rig.rpm()
+        if min(now) < 300:
+            raise RuntimeError("a fan stopped after the release (%d/%d rpm)" % now)
+        if wrong:
+            return None, wrong
+        return fmap, "%d/%d -> %d/%d rpm, released to %d/%d" % (rest + top + now)
+    finally:
+        rig.close()
+
+
+def fans_to_max():
+    """Last resort when a calibration went wrong: the firmware's own max-fan
+    flag, through the kernel (hp-wmi), not through the EC."""
+    hp = hwmon_dir("hp")
+    try:
+        with open(hp + "/pwm1_enable", "w") as f:
+            f.write("0")
+        return True
+    except (OSError, TypeError):
+        return False
+
+
+def cmd_calibrate(args):
+    """Find out how this laptop's fans are driven. Without --run it only reads."""
+    if IS_WIN:
+        print("calibrate: Linux only for now (Windows has no second sensor source "
+              "to prove the map against)")
+        return 1
+    product, board = model_info()
+    print("%s / board %s / BIOS %s" % (product or "?", board or "?", bios_version() or "?"))
+    if board in BLOCKED_BOARDS:
+        print("refused: the 2025 OMEN MAX has another EC layout, and these addresses "
+              "corrupt it. Nothing was read or written.")
+        return 1
+    if not board or not re.search(r"omen|victus", product, re.I) \
+            or re.search(r"desktop", product, re.I):
+        print("refused: not an HP OMEN or Victus laptop.")
+        return 1
+    if not os.path.exists(ECIO):
+        subprocess.run(["modprobe", "ec_sys", "write_support=1"],
+                       stderr=subprocess.DEVNULL)
+    rig = MappedRig(CAL_FORMS[0])
+    try:
+        ev, problems = prove_map(rig)
+    finally:
+        rig.close()
+
+    def show(v):
+        return "?" if v is None else "%.0f" % v
+
+    print("                 EC        kernel / driver")
+    print("  CPU temp   %6d C   %6s C" % (ev["cpu"], show(ev["cpu_ref"])))
+    print("  GPU temp   %6d C   %6s C" % (ev["gpu"], show(ev["gpu_ref"])))
+    for i, name in enumerate(("CPU fan", "GPU fan")):
+        print("  %s    %6d rpm %6s rpm" % (name, ev["rpm"][i], show(ev["rpm_ref"][i])))
+    print("  raw: 0x2C..2F=%s 0x34..35=%s 0x62=0x%02X" % (
+        "/".join(map(str, ev["percent"])), "/".join(map(str, ev["speed"])), ev["omcc"]))
+    if problems:
+        print("\nThis EC does not match the OMEN map, so the fans stay with HP's firmware:")
+        for p in problems:
+            print("  - " + p)
+        print("Nothing was written. Power modes still work. Please open an issue with "
+              "this output.")
+        return 1
+    print("\nThe EC matches the OMEN map.")
+    if model_verified():
+        print("This board is already verified: nothing to calibrate.")
+        return 0
+    if not args.run:
+        if board_calibration(board):
+            print("Already calibrated: `sudo omenctl start` drives the fans.")
+        else:
+            print("Nothing was written. Next: `sudo omenctl calibrate --run` (about two "
+                  "minutes, the fans get loud).")
+        return 0
+    return run_calibration(args, product, board, ev)
+
+
+def run_calibration(args, product, board, ev):
+    """The half of calibrate that writes. Everything above already passed."""
+    with open(LOCK, "w") as lock:           # the daemon cannot start meanwhile
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("stop the fan daemon first: sudo omenctl stop")
+            return 1
+        for unit in ("nbfc_service", "ohman-helper"):
+            if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+                print("stop %s first: two programs must not drive the fans" % unit)
+                return 1
+        try:
+            os.close(os.open(ECIO, os.O_RDWR))
+        except OSError as e:
+            print("the EC is read-only (%s): reload the module with\n"
+                  "  sudo modprobe -r ec_sys && sudo modprobe ec_sys write_support=1" % e)
+            return 1
+        if ev["omcc"] != MANUAL_OFF:
+            print("another program holds the fans in manual mode; stop it first")
+            return 1
+        if ev["cpu_ref"] > CAL_MAX_TEMP or max(ev["rpm"]) > CAL_MAX_REST:
+            print("too warm or too loud to measure: let the laptop idle, then try again")
+            return 1
+        if not args.yes:
+            print("\nThis writes the fan registers of a board omenctl has never been "
+                  "tested on.\nClose your work first, keep the laptop plugged in and "
+                  "idle, and do not interrupt it.")
+            try:
+                if input("Type yes to start: ").strip().lower() != "yes":
+                    print("cancelled, nothing was written")
+                    return 1
+            except EOFError:
+                print("cancelled, nothing was written")
+                return 1
+        # Ctrl-C and SIGTERM must reach the `finally` that releases the fans
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        found = None
+        try:
+            for form in CAL_FORMS:
+                print("  trying %s ..." % form, flush=True)
+                found, what = try_form(form)
+                print("    " + what, flush=True)
+                if found or what != "no effect on the fans":
+                    break
+        except (RuntimeError, OSError) as e:
+            print("STOPPED: %s" % e)
+            print("The firmware was asked for maximum fan speed." if fans_to_max()
+                  else "Could not ask the firmware for maximum fan speed.")
+            print("Reboot now: that gives the fans back to HP's firmware. Nothing was "
+                  "saved. Please open an issue with this output.")
+            return 1
+        if not found:
+            print("No setpoint drives these fans safely. Nothing was saved; the fans stay "
+                  "with HP's firmware. Please open an issue with this output.")
+            return 1
+        os.makedirs(os.path.dirname(BOARD_FILE), exist_ok=True)
+        tmp = BOARD_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"board": board, "bios": bios_version(), "product": product,
+                       "date": time.strftime("%Y-%m-%d"), "fans": found.as_dict()},
+                      f, indent=2)
+        os.replace(tmp, BOARD_FILE)
+    print("\nCalibrated: %s" % found)
+    print("Saved to %s, for this board and this BIOS version only." % BOARD_FILE)
+    print("Start the fan daemon:  sudo systemctl enable --now omenctl")
+    print("Please open an issue with this output, so the board can be listed.")
+    return 0
 
 
 def _apply_win_paths():
@@ -3908,8 +4491,8 @@ def main():
         winrt.enable_vt()
     ap = argparse.ArgumentParser(
         prog="omenctl",
-        description="Fans and power for HP OMEN laptops: fan control is "
-                    "board-gated; power profiles and monitoring are portable. "
+        description="Fans and power for HP OMEN laptops. On a model that is not "
+                    "verified yet, start with `probe` and `calibrate`. "
                     "(Design notes: see the top of omenctl.py.)")
     ap.add_argument("--version", action="version",
                     version="omenctl %s" % __version__)
@@ -3921,6 +4504,14 @@ def main():
     p = sub.add_parser("probe", help="read-only capability report for this board")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("calibrate",
+                       help="enable fan control on another OMEN/Victus (read-only "
+                            "without --run)")
+    p.add_argument("--run", action="store_true",
+                   help="drive the fans for about two minutes and store the result")
+    p.add_argument("--yes", action="store_true", help="with --run: do not ask")
+    p.set_defaults(func=cmd_calibrate)
 
     p = sub.add_parser("status", help="fans, power, battery (-w: live view)")
     p.add_argument("-w", "--watch", action="store_true",

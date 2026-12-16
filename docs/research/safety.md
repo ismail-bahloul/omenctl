@@ -61,6 +61,13 @@ Both write `255`. The redundancy is deliberate.
 after a flash experiment or a broken DMI, you still have to be able to write the
 `255`s. Every other fan command stays gated.
 
+It does not write blindly, though. The daemon records the registers it drives in
+`/run/omenctl/map.json` before its first write, and `reset --raw` releases those. On
+a board that is readable but neither verified nor calibrated, omenctl never held the
+fans, so there is nothing to release and the EC is not touched. Before that, starting
+the service on an unknown board was refused, but its stop path still wrote `255` to
+`0x2C` / `0x2D`.
+
 ## Minimal reads
 
 Every byte read through `ec_sys` is an ACPI-EC transaction, under the same lock
@@ -77,22 +84,23 @@ The offsets `0x2C`, `0x2D`, `0x57`, `0x49` and the values `255` / `0x06` were
 measured on `88D2`. On another OMEN, the same bytes can mean something else.
 Writing `255` at the wrong offset can be harmless… or freeze the fans.
 
-So `omenctl` refuses the fan commands (`fan`, `curve`, `tui`, `status`,
-`start` / `stop`, `enable` / `disable`, `restart`, `reset`) when the DMI is not
-a verified board, except `reset --raw`, which must always be able to release
-the latch. `profile`, `boost`, `watch`, `doctor` and `probe` do not touch the fan
-map, so they remain available.
+So `omenctl` refuses the fan commands (`fan`, `curve`, `tui`, `start` / `stop`,
+`enable` / `disable`, `restart`, `reset`) unless the board is verified, or
+[calibrated](../laptops.md) on that very machine. `status` then shows power only.
+`profile`, `boost`, `watch`, `doctor` and `probe` do not touch the fan map, so they
+remain available.
 
-`sudo omenctl probe` is the report to attach for a new board. It is read-only
-and writes neither the EC, nor the SMU, nor an EFI variable.
+`sudo omenctl calibrate` is the report to attach for a new board. Without `--run` it
+is read-only.
 
 ## Porting omenctl to another board
 
-Checklist, in this order:
+`omenctl calibrate --run` automates steps 1 to 3 and refuses to save anything if one
+fails. This is the full checklist, for a board that should become verified:
 
 1. **Read before writing.** Dump, correlate the bytes with `hwmon` and
    `k10temp`. Do not guess.
-2. **Find the setpoint form.** `XSS` in percent or `SRP` in krpm? They are not
+2. **Find the setpoint form.** `XSS` in percent or `SRP` in rpm/100? They are not
    always both active.
 3. **Find the release value.** On this board it is `255`; check yours by
    stopping a known writer (`nbfc`) cleanly and seeing whether the EC takes over.
@@ -105,7 +113,7 @@ Checklist, in this order:
 
 ## Do not
 
-- Do not bypass the board gate "just to test". Use `probe`, then measure.
+- Do not bypass the board gate "just to test". Use `calibrate`, then measure.
 - Do not remove the exit `255` because "the EC seems to take over". The
   `kill -9` test shows the opposite.
 - Do not run two fan tools at the same time, even briefly.
