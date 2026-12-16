@@ -40,7 +40,8 @@ curve demands and the cooler fan's radiator helps the hot die. Coupling is on
 curve duties, not raw temperatures (each curve already encodes its die's
 thresholds). The other modes keep the fans independent.
 
-PM table fields used by the watcher:
+PM table fields read by omenctl (the watcher polls all of them except
+`PPT LIMIT APU`, which is only checked when a profile is applied):
 
 | Offset | Field |
 |---|---|
@@ -93,8 +94,12 @@ So, on this machine:
 
 ## What does nothing
 
-Two paths tested and closed:
+Three paths tested and closed:
 
+- **`PPT APU`** does not cap the package in `perf`. Under a 2 min all-core AES
+  load (2026-12-16), its live value tracked `PPT slow` up to 53.5 W against a
+  42 W limit. The real cap was Tctl: 90 °C, with the package settling around
+  46-48 W. So the watcher does not need to poll this field.
 - **`PL4`** reads `0 W`: there is no separate package budget to exploit.
 - **The "base concurrent" limit** reads `0`: no lever there either.
 

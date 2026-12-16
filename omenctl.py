@@ -206,14 +206,16 @@ DEFAULT_THR = [[tuple(x) for x in f["thr"]] for f in FANS]
 # sustained / 90 C Tctl envelope (PROFILES below), which the default curve
 # only out-cools after the thermal limit is already reached (at 87 C it asks
 # for just 50 %). These ask for 70 % at 83 C and 85 % at 87 C on the CPU fan,
-# so in a sustained load the fans are already well up before Tctl is reached. Only
+# so in a sustained load the fans are already well up before Tctl is reached. The
+# 69/74 C steps stay modest: light load (~7 W) hovers around 68-71 C there, and
+# the 74 C step only lets go at 67 C. Only
 # `perf` uses them; auto/quiet/eco keep the defaults above. A fans.json
 # "perf" section overrides this preset (see load_curve_file).
 PERF_DEFAULT_THR = [
-    [(50, 0, 12), (60, 49, 18), (65, 58, 25), (69, 63, 32), (74, 67, 42),
+    [(50, 0, 12), (60, 49, 18), (65, 58, 25), (69, 63, 28), (74, 67, 35),
      (79, 71, 55), (83, 76, 70), (87, 80, 85), (91, 85, 95), (94, 89, 100),
      (100, 92, 100)],
-    [(50, 0, 12), (60, 49, 18), (65, 58, 28), (69, 63, 35), (74, 67, 42),
+    [(50, 0, 12), (60, 49, 18), (65, 58, 28), (69, 63, 30), (74, 67, 35),
      (79, 71, 55), (83, 76, 65), (87, 80, 80), (91, 85, 92), (94, 89, 100),
      (100, 92, 100)],
 ]

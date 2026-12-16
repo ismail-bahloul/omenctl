@@ -139,8 +139,8 @@ def main():
         return ("ok", 75, 60)
     rc, w, r, out = run(switch_script, 6)
     open(oc.MODE_FILE, "w").write("auto\n")
-    ok.append(check("auto->perf mid-run: perf curve + coupled fans (75/60 C: 28/16 -> 42/42 %)",
-                    w == [(CPU, 28), (GPU, 16), (CPU, 42), (GPU, 42)]
+    ok.append(check("auto->perf mid-run: perf curve + coupled fans (75/60 C: 28/16 -> 35/35 %)",
+                    w == [(CPU, 28), (GPU, 16), (CPU, 35), (GPU, 35)]
                     and "perf fan curve active (mode perf)" in out, str(w)))
     open(oc.MODE_FILE, "w").write("perf\n")
     rc, w, r, out = run(lambda n: ("ok", 60, 85), 4)
