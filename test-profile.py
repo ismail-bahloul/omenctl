@@ -234,6 +234,107 @@ def target_test():
     print("PASS  watcher target limits follow the stored mode")
 
 
+def watcher_test():
+    """What makes the watcher apply again, on a fake clock and fake limits."""
+    import contextlib
+    import io
+    keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
+    names = ("pm_limits", "pm_limit_values", "source_profile", "peek_mode", "read_mode",
+             "apply_stored_mode", "time")
+    old = {n: getattr(oc, n) for n in names}
+
+    class World:
+        now, source, mode, result, smu = 100.0, "ac", "auto", True, True
+        limits, applies = {}, 0
+
+        def set(self, name):
+            self.limits = dict(oc.expected_limits(oc.PROFILES[name]))
+
+        def apply(self, ops, quiet_if_recent=0.0):
+            self.applies += 1
+            if self.result:
+                self.set(oc.mode_profile(self.mode))
+            return self.result
+
+    w = World()
+    oc.pm_limit_values = lambda: dict(w.limits) if w.smu else {}
+    oc.pm_limits = lambda: tuple(w.limits[k] for k in keys) if w.smu else None
+    oc.source_profile = lambda: w.source
+    oc.peek_mode = oc.read_mode = lambda: w.mode
+    oc.apply_stored_mode = w.apply
+    oc.time = type("Clock", (), {"monotonic": staticmethod(lambda: w.now)})
+
+    def ticks(n=1, event=None):
+        """`n` ticks one second apart -> how many applies they caused."""
+        before = w.applies
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(n):
+                w.now += 1
+                dog.tick(event)
+        return w.applies - before
+
+    def start():
+        with contextlib.redirect_stdout(io.StringIO()):
+            d = oc.Watcher()
+            d.reapply("startup")
+        w.now += 10
+        return d
+    try:
+        w.set("perf")
+        dog = start()
+        assert w.applies == 1 and w.limits["STAPM LIMIT"] == 28.0
+        assert ticks(20) == 0, "nothing moved, nothing to do"
+
+        w.source = "battery"                      # unplugged; the firmware does nothing
+        assert ticks(1) == 1 and w.limits["STAPM LIMIT"] == 15.0
+        w.source = "ac"                           # plugged back within 3 s: late, not lost
+        assert ticks(1) == 0 and ticks(4) == 1 and w.limits["STAPM LIMIT"] == 28.0
+        assert ticks(20) == 0
+
+        w.set("perf")                             # the firmware moves the limits
+        assert ticks(1) == 1 and w.limits["STAPM LIMIT"] == 28.0
+        w.set("perf")                             # and again at once: not adopted
+        assert ticks(1) == 0 and ticks(4) == 1 and w.limits["STAPM LIMIT"] == 28.0
+        w.now += 10
+        assert ticks(1, "platform_profile -> 'balanced'") == 1
+
+        w.now += 10                               # `omenctl profile perf` in a terminal
+        w.mode = "perf"
+        w.set("perf")
+        assert ticks(5) == 0, "someone else applied the stored mode"
+        w.source = "battery"
+        assert ticks(5) == 0, "perf does not follow the power source"
+        w.mode, w.source = "auto", "ac"
+        w.set("ac")
+        ticks(5)
+
+        w.result = None                           # a udev rule was faster...
+        w.source = "battery"
+        w.set("battery")
+        assert ticks(5) == 1, "...and did the job"
+        w.source = "ac"                           # ...or ran before the change showed
+        assert ticks(1) == 1
+        w.result = True
+        assert ticks(5) == 1 and w.limits["STAPM LIMIT"] == 28.0
+
+        w.now += 10
+        w.result = False                          # refused: keeps trying, every 3 s at most
+        w.source = "battery"
+        assert 3 <= ticks(12) <= 4
+        w.result = True
+        assert ticks(4) == 1 and ticks(10) == 0
+
+        w.smu = False                             # Intel: no limits to read
+        dog = start()
+        assert ticks(10) == 0
+        w.source = "ac"
+        assert ticks(10) == 1
+    finally:
+        for name, value in old.items():
+            setattr(oc, name, value)
+    print("PASS  watcher: power source, drift, too-soon retries, other applies, no SMU")
+
+
 def stored_mode_test():
     """A failed apply must not debounce the next attempt; a skip must."""
     old = (oc.APPLY_LOCK, oc.LAST_APPLY, oc.BOOT_SEEN, oc.apply_mode, oc.read_mode)
@@ -373,6 +474,7 @@ def main():
     other_cpu_test()
     tune_test()
     target_test()
+    watcher_test()
     stored_mode_test()
     capability_gate_test()
     degraded_status_test()

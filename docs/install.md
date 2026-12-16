@@ -21,7 +21,8 @@ sudo omenctl probe
 The package enables nothing on purpose. Once the probe looks right:
 
 ```sh
-# power modes: re-applied at boot and when the firmware resets the limits
+# power modes: re-applied at boot, when you plug or unplug the charger, and
+# when the firmware resets the limits
 sudo systemctl enable --now omenctl-profile.service omenctl-profile.timer \
     omenctl-watch.service
 

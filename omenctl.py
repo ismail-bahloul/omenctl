@@ -3630,6 +3630,9 @@ def cmd_tune(args):
 #    resume): invisible to inotify, so the limits are polled. Reading them is
 #    nearly free -- the SMU PM table is one read(), no SMU command, no ACPI call.
 #
+# The same loop looks at the power source, because `auto` and `quiet` follow it and
+# the firmware does not always move the limits when the charger comes or goes.
+#
 # The profile is only re-applied when the values actually move.
 
 IN_MODIFY, IN_CLOSE_WRITE, IN_NONBLOCK = 0x2, 0x8, 0o4000
@@ -3668,6 +3671,56 @@ def target_pm_limits():
     return tuple(round(want[k], 1) for k in keys)
 
 
+class Watcher:
+    """When the stored mode has to be applied again. `known` is the limits it
+    expects to keep seeing, `source` the power source of the last apply."""
+
+    def __init__(self):
+        self.last = self.source = self.known = None
+
+    @staticmethod
+    def on_target():
+        return not limit_problems(tuned_profile(mode_profile(peek_mode())), pm_limit_values())
+
+    def reapply(self, reason):
+        """Apply the stored mode. Too soon after the last attempt it does nothing and
+        keeps `known` and `source` as they are, so the next tick asks again."""
+        if self.last is not None and time.monotonic() - self.last < WATCH_MIN_INTERVAL:
+            return
+        self.last = t0 = time.monotonic()
+        source = source_profile()           # before the apply: a later change must show
+        try:
+            done = apply_stored_mode(Ops(False), quiet_if_recent=1.0)
+        except OSError as e:
+            print("FAILED to re-apply after %s: %s" % (reason, e), flush=True)
+            done = False
+        else:
+            print("skipped after %s: another apply just ran" % reason if done is None else
+                  "%s after %s in %.2fs" % ("re-applied" if done else "FAILED to apply",
+                                            reason, time.monotonic() - t0), flush=True)
+        if done is None:
+            done = self.on_target()         # did that other apply see this change?
+            if not done:
+                source = self.source
+        self.source = source
+        self.known = pm_limits() if done else target_pm_limits()
+
+    def tick(self, event=None):
+        """One look at the machine; `event` names a platform_profile write."""
+        cur, reason = pm_limits(), event
+        if reason is None and peek_mode() in ("auto", "quiet"):
+            source = source_profile()
+            if source != self.source:
+                reason = "power source -> %s" % source
+        if reason is None and None not in (cur, self.known) and cur != self.known:
+            if not self.on_target():        # on target: someone else applied the mode
+                reason = "limits moved %s -> %s" % (describe(self.known), describe(cur))
+        if reason is not None:
+            self.reapply(reason)
+        elif cur is not None:
+            self.known = cur
+
+
 def cmd_watch(_args):
     import ctypes
     import ctypes.util
@@ -3683,52 +3736,21 @@ def cmd_watch(_args):
                               IN_MODIFY | IN_CLOSE_WRITE) < 0:
         sys.exit("omenctl watch: cannot watch %s (errno %d)"
                  % (PLATFORM_PROFILE, ctypes.get_errno()))
-    last = [0.0]
-
-    def reapply(reason):
-        """True = refresh `known`; False = the apply failed, keep the target."""
-        if time.monotonic() - last[0] < WATCH_MIN_INTERVAL:
-            return True                # debounced: another apply just ran
-        last[0] = t0 = time.monotonic()
-        try:
-            done = apply_stored_mode(Ops(False), quiet_if_recent=1.0)
-            elapsed = time.monotonic() - t0
-            if done is None:
-                print("skipped after %s: another apply just ran" % reason, flush=True)
-                return True
-            print(("re-applied after %s in %.2fs" if done else
-                   "FAILED to apply after %s in %.2fs") % (reason, elapsed),
-                  flush=True)
-            return done
-        except OSError as e:
-            print("FAILED to re-apply after %s: %s" % (reason, e), flush=True)
-            return False
-
-    print("watching %s and the SMU limits (now %s)"
+    print("watching %s, the power source and the SMU limits (now %s)"
           % (PLATFORM_PROFILE, describe(pm_limits())), flush=True)
     # Known-good state first: a watcher started while the limits are already off
     # target would otherwise adopt the wrong values and never correct them.
-    startup_ok = reapply("startup")
-    known = pm_limits() if startup_ok else target_pm_limits()
-    print("baseline after startup apply: %s" % describe(known), flush=True)
+    watcher = Watcher()
+    watcher.reapply("startup")
+    print("baseline after startup apply: %s" % describe(watcher.known), flush=True)
     while not stop:
-        r, _, _ = select.select([fd], [], [], WATCH_POLL)
-        if r:                                             # 1. platform_profile write
+        event = None
+        if select.select([fd], [], [], WATCH_POLL)[0]:
             drain(fd)
             time.sleep(WATCH_DEBOUNCE)
             drain(fd)
-            if reapply("platform_profile -> %r" % sysfs(PLATFORM_PROFILE, "?")):
-                known = pm_limits()
-            continue
-        cur = pm_limits()                                 # 2. silent drift
-        if cur is not None and known is not None and cur != known:
-            print("limits moved %s -> %s" % (describe(known), describe(cur)), flush=True)
-            # adopt the new value only if we really re-applied; a debounced event
-            # keeps the old one so the next tick retries
-            if reapply("silent limit change"):
-                known = pm_limits()
-        elif cur is not None:
-            known = cur
+            event = "platform_profile -> %r" % sysfs(PLATFORM_PROFILE, "?")
+        watcher.tick(event)
     return 0
 
 
