@@ -1860,11 +1860,12 @@ def _temp_graph(hist, width, height, min_span=20):
 
 def _tui_power_rows(p):
     """The Power card, most useful row first: (label, gauge or None, [(code, text)]),
-    where gauge = (animation key, fraction, colour code)."""
+    where gauge = (animation key, fraction, colour code). Only what is worth watching:
+    the governor, the TDC/EDC currents and the cycle count are in `status`."""
     ra, rows = p["ra"], []
     pkg, lim = p["pkg_w"], ra.get("STAPM LIMIT")
     if pkg is not None and lim:
-        rows.append(("cpu pkg", ("pkg", pkg / lim, PURPLE),
+        rows.append(("cpu", ("pkg", pkg / lim, PURPLE),
                      [("1", "%4.1f" % pkg), ("90", " / %g W" % lim)]))
     if p["bat_w"] and p["bat_status"] == "Discharging":
         hours = p["bat_wh"] / p["bat_w"]
@@ -1873,16 +1874,12 @@ def _tui_power_rows(p):
                      [("1", "%4.1f W" % p["bat_w"]),
                       ("90", "  ~%dh%02d" % (hours, (hours % 1) * 60))]))
     ghz = "%.2f GHz" % (p["fmax"] / 1e6) if p["fmax"] else "?"
-    rows.append(("cpu", None, [("", "%s · %s · " % (p["gov"], ghz)),
-                               (GREEN, "boost on") if p["boost"] else (YELLOW, "boost off")]))
-    live = p.get("ra_live") or {}
-    if live:
-        rows.append(("tdc", None, [("90", "vdd %.1f/%g · soc %.1f/%g A" % (
-            live.get("TDC VALUE VDD", 0), ra.get("TDC LIMIT VDD", 0),
-            live.get("TDC VALUE SOC", 0), ra.get("TDC LIMIT SOC", 0)))]))
-    rows.append(("gpu", None, [
-        (GREEN if p["dgpu_state"] == "asleep" else "", dgpu_text(p["dgpu"], p["dgpu_state"])),
-        ("", " · iGPU %s" % (p["dpm"] or "?"))]))
+    rows.append(("clock", None, [("", "max %s · " % ghz),
+                                 (GREEN, "boost on") if p["boost"] else (YELLOW, "boost off")]))
+    gpu = [(GREEN if p["dgpu_state"] == "asleep" else "", dgpu_text(p["dgpu"], p["dgpu_state"]))]
+    if p["dpm"] not in (None, "auto"):           # auto is the normal state: nothing to say
+        gpu.append(("", " · iGPU %s" % p["dpm"]))
+    rows.append(("gpu", None, gpu))
     return rows
 
 
@@ -1897,8 +1894,6 @@ def _tui_battery_rows(p):
     into = (" · %.1f W in" % p["bat_w"] if p["bat_status"] == "Charging" and p["bat_w"] else "")
     rows = [("charge", ("battery", pct / 100.0, code),
              [("1", "%3d%%" % pct), ("90", " %s%s" % (p["bat_status"] or "?", into))])]
-    if p["bat_cycles"]:
-        rows.append(("cycles", None, [("", "%d" % p["bat_cycles"])]))
     if p["bat_extender"]:
         rows.append(("limit", None, [(YELLOW, "adaptive extender on")]))
     return rows
@@ -1994,8 +1989,10 @@ def tui_main(stdscr, args):
             return text
         return paint, segs
 
-    def temp_row(y, x, room, name, temp, hist):
-        """'48°C ↗ ███▏░░░░░ max 71°', optionally preceded by the sensor's name."""
+    def temp_row(y, x, room, name, temp, hist, gauge):
+        """'48°C ↗ ███▏░░░░░ max 71°', optionally preceded by the sensor's name. No
+        gauge above a chart, which shows the same thing; the peak then stays next to
+        the temperature, away from the chart's scale."""
         peak = max(hist[-PEAK_SAMPLES:], default=temp)
         code = _temp_code(temp)
         if name:
@@ -2007,7 +2004,9 @@ def tui_main(stdscr, args):
         put(y, x + 6, _trend(hist) or " ", attr("90"))
         tail = "max %.0f°" % peak
         width = room - 8 - len(tail) - 1
-        if width >= 4:
+        if not gauge:
+            put(y, x + 9, tail, attr("90"))
+        elif width >= 4:
             paint, segs = collect()
             shown = eased("temp%d,%d" % (y, x), temp)
             _temp_gauge(shown, shown, width, paint)
@@ -2149,14 +2148,14 @@ def tui_main(stdscr, args):
             for (name, temp), (cy, x, cw) in zip(temps, spots):
                 card(cy, x, ch, cw, name, _temp_code(temp))
                 hist = mon.hist[name]
-                # the card's title names the sensor; the key keeps the animation apart
-                temp_row(cy + 1, x + 2, cw - 4, None, temp, hist)
+                # the card's title names the sensor
+                temp_row(cy + 1, x + 2, cw - 4, None, temp, hist, not plan["graph"])
                 if plan["graph"]:
                     graph(cy + 2, x + 2, plan["graph"], cw - 4, hist)
         elif plan["thermal"]:
             card(y, 0, 4, w, "Temperature")
             for r, (name, temp) in enumerate(temps):
-                temp_row(y + 1 + r, 2, w - 4, name, temp, mon.hist[name])
+                temp_row(y + 1 + r, 2, w - 4, name, temp, mon.hist[name], True)
             y += 4
         fans_card(y, w)
         y += 4

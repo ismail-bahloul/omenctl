@@ -317,14 +317,13 @@ def live_smu_test():
     busy = {k: 100.4 for k in live}
     for row in oc.render_power(dict(power, ra_live=busy), 8, flat, 58):
         assert len(row) <= 62, (len(row), row)
-    assert "tdc" in [r[0] for r in oc._tui_power_rows(power)]
+    assert "tdc" not in [r[0] for r in oc._tui_power_rows(power)], "`status` has the detail"
     assert oc._power_json(power)["limits_live"]["PPT VALUE FAST"] == 11.5
 
     # without live values (Intel, Windows, older module) nothing is shown
     for bare in (POWER, dict(POWER, ra_live={})):
         text = "\n".join(oc.render_power(bare, 8, flat, 58))
         assert "live" not in text and "tdc" not in text, text
-        assert "tdc" not in [r[0] for r in oc._tui_power_rows(bare)]
         assert oc._power_json(bare)["limits_live"] == {}
     print("PASS  live SMU values (offsets, status, TUI, JSON, absent)")
 
@@ -378,24 +377,27 @@ def tui_test():
     assert oc._ease(59.95, 60.0, 0.03) == 60.0, "must settle, or the UI never goes idle"
 
     labels = [r[0] for r in oc._tui_power_rows(POWER)]
-    assert labels == ["cpu pkg", "cpu", "gpu"], labels
+    assert labels == ["cpu", "clock", "gpu"], labels
+    words = lambda row: "".join(t for _, t in row[2])
+    assert words(oc._tui_power_rows(POWER)[1]) == "max 3.20 GHz · boost off"
     # the gpu row is the card's real state, not "a driver is bound"
     for state, want in (("awake", "nvidia awake"), ("asleep", "nvidia asleep"), (None, "nvidia")):
         p = dict(POWER, dgpu_state=state)
         row = oc._tui_power_rows(p)[-1]
-        assert "".join(t for _, t in row[2]) == want + " · iGPU auto", row
+        assert words(row) == want, row
+        assert words(oc._tui_power_rows(dict(p, dpm="low"))[-1]) == want + " · iGPU low"
         assert (row[2][0][0] == oc.GREEN) == (state == "asleep"), row
         text = "\n".join(oc.render_power(p, 8, lambda c, s: s, 58))
         assert "dGPU %s · iGPU dpm auto" % want in text, text
         assert oc._power_json(p)["dgpu_state"] == state
     none = oc._tui_power_rows(dict(POWER, dgpu=None, dgpu_state=None))[-1]
     assert none[2][0][1] == "none", none
-    assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "cycles", "limit"]
+    assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "limit"]
     assert "limit" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_extender=False))]
     # no health figure anywhere: the BIOS charge cap would read as wear
     assert not any("health" in k or k.endswith("_wh") for k in oc._battery_json(POWER))
     assert "health" not in "\n".join(oc.render_power(POWER, 8, lambda c, s: s, 58))
-    assert "cycles" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_cycles=0))]
+    assert "cycles" in "\n".join(oc.render_power(POWER, 8, lambda c, s: s, 58))
     assert oc._tui_battery_rows(dict(POWER, bat_pct=None)) == []
     discharging = dict(POWER, bat_status="Discharging", bat_w=20.0)
     assert [r[0] for r in oc._tui_power_rows(discharging)][1] == "system"
