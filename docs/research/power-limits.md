@@ -40,8 +40,8 @@ curve demands and the cooler fan's radiator helps the hot die. Coupling is on
 curve duties, not raw temperatures (each curve already encodes its die's
 thresholds). The other modes keep the fans independent.
 
-PM table fields read by omenctl (the watcher polls all of them except
-`PPT LIMIT APU`, which is only checked when a profile is applied):
+PM table fields read by omenctl (the watcher polls STAPM, PPT fast, PPT slow and
+Tctl; `PPT LIMIT APU` is only checked when a profile is applied):
 
 | Offset | Field |
 |---|---|
@@ -49,7 +49,15 @@ PM table fields read by omenctl (the watcher polls all of them except
 | `0x08` | `PPT LIMIT FAST` |
 | `0x10` | `PPT LIMIT SLOW` |
 | `0x18` | `PPT LIMIT APU` |
+| `0x20` | `TDC LIMIT VDD` |
+| `0x28` | `TDC LIMIT SOC` |
+| `0x30` | `EDC LIMIT VDD` |
+| `0x38` | `EDC LIMIT SOC` |
 | `0x40` | `THM LIMIT CORE` (Tctl) |
+
+Each limit is followed by its live value, 4 bytes later. `status`, the TUI,
+`status --json` (`limits_live`) and `doctor` show them. TDC and EDC are display
+only: omenctl never writes them.
 
 ## A write that holds, but not by itself
 

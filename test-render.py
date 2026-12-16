@@ -251,6 +251,48 @@ def gauge_test():
     print("PASS  temperature gauge (scale, clamping, peak tick, colours)")
 
 
+def live_smu_test():
+    """The live twins of the SMU limits: parsed at +4, shown only when readable."""
+    import struct
+    table = bytearray(0x48)
+    for i in range(9):                                  # limit i = 10*i, live = 10*i + 1.5
+        struct.pack_into("<ff", table, i * 8, 10.0 * i, 10.0 * i + 1.5)
+    saved, win = oc.pm_read, oc.IS_WIN
+    oc.IS_WIN = False
+    try:
+        oc.pm_read = lambda size=len(table): bytes(table[:size])
+        ra, live = oc.pm_limit_values(), oc.pm_live_values()
+        oc.pm_read = lambda size=0: None
+        assert oc.pm_live_values() == {}, "no PM table, no live values"
+    finally:
+        oc.pm_read, oc.IS_WIN = saved, win
+    assert len(ra) == len(live) == 9
+    for name, value in ra.items():
+        assert live[name.replace("LIMIT", "VALUE")] == value + 1.5, name
+    assert ra["EDC LIMIT VDD"] == 60.0 and live["EDC VALUE VDD"] == 61.5
+
+    flat = lambda code, text: text
+    power = dict(POWER, ra=ra, ra_live=live)
+    rows = oc.render_power(power, 8, flat, 58)
+    text = "\n".join(rows)
+    assert "slow 21.5 · fast 11.5 · apu 31.5 · stapm 1.5 W" in text, text
+    assert "tdc     vdd 41.5/40 · soc 51.5/50 A" in text, text
+    assert "edc     vdd 61.5/60 · soc 71.5/70 A" in text, text
+    busy = {k: 100.4 for k in live}
+    for row in oc.render_power(dict(power, ra_live=busy), 8, flat, 58):
+        assert len(row) <= 62, (len(row), row)
+    assert "tdc" in [r[0] for r in oc._tui_power_rows(power)]
+    assert oc._power_json(power)["limits_live"]["PPT VALUE FAST"] == 11.5
+
+    # without live values (Intel, Windows, older module) nothing is shown
+    for bare in (POWER, dict(POWER, ra_live={})):
+        text = "\n".join(oc.render_power(bare, 8, flat, 58))
+        assert "live" not in text and "tdc" not in text, text
+        assert "tdc" not in [r[0] for r in oc._tui_power_rows(bare)]
+        assert oc._power_json(bare)["limits_live"] == {}
+    print("PASS  live SMU values (offsets, status, TUI, JSON, absent)")
+
+
 def tui_test():
     """The TUI's pure parts: planning, graph, easing, rows, the worker thread."""
     import threading
@@ -476,6 +518,7 @@ def main():
     curve_test()
     graph_test()
     gauge_test()
+    live_smu_test()
     tui_test()
     editor_test()
     return 0

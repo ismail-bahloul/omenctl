@@ -878,7 +878,13 @@ def pm_read(nbytes=0x44):
 
 
 PM_LIMITS = {"STAPM LIMIT": 0x00, "PPT LIMIT FAST": 0x08, "PPT LIMIT SLOW": 0x10,
-             "PPT LIMIT APU": 0x18, "THM LIMIT CORE": 0x40}    # docs/research/power-limits.md
+             "PPT LIMIT APU": 0x18, "TDC LIMIT VDD": 0x20, "TDC LIMIT SOC": 0x28,
+             "EDC LIMIT VDD": 0x30, "EDC LIMIT SOC": 0x38,
+             "THM LIMIT CORE": 0x40}    # docs/research/power-limits.md
+# Live twins: every limit is followed by its live reading, at +4.
+PM_LIVE = {"STAPM VALUE": 0x04, "PPT VALUE FAST": 0x0C, "PPT VALUE SLOW": 0x14,
+           "PPT VALUE APU": 0x1C, "TDC VALUE VDD": 0x24, "TDC VALUE SOC": 0x2C,
+           "EDC VALUE VDD": 0x34, "EDC VALUE SOC": 0x3C, "THM VALUE CORE": 0x44}
 
 
 def pm_limit_values():
@@ -891,6 +897,17 @@ def pm_limit_values():
     if raw is None:
         return {}
     return {k: struct.unpack_from("<f", raw, o)[0] for k, o in PM_LIMITS.items()}
+
+
+def pm_live_values():
+    """The live twins of PM_LIMITS (current draw per limit), read-only.
+    {} where there is no ryzen_smu PM table (Windows: not parsed)."""
+    if IS_WIN:
+        return {}
+    raw = pm_read(0x48)
+    if raw is None:
+        return {}
+    return {k: struct.unpack_from("<f", raw, o)[0] for k, o in PM_LIVE.items()}
 
 
 RAPL = "/sys/class/powercap/intel-rapl:0/"     # package energy counter (Zen: same name)
@@ -979,7 +996,8 @@ def power_state(ra, rig, pkg_w, battery=None):
     power_now = read_int(bat + "power_now")
     return {"gov": gov, "fmax": fmax, "boost": sysfs(BOOST) == "1", "ac": ac,
             "mode": read_mode(),
-            "dgpu": drv, "dpm": dpm, "ra": ra, "pkg_w": pkg_w,
+            "dgpu": drv, "dpm": dpm, "ra": ra, "ra_live": pm_live_values(),
+            "pkg_w": pkg_w,
             "bat_pct": read_int(bat + "capacity"),
             "bat_status": sysfs(bat + "status"),
             "bat_w": power_now / 1e6 if power_now else None,
@@ -1021,6 +1039,15 @@ def render_power(p, bar_w, paint, width):
         lines.append(_row("limits", paint("90", "slow %g W · fast %g W · apu %g W · tctl %g °C" % (
             ra.get("PPT LIMIT SLOW", 0), ra.get("PPT LIMIT FAST", 0),
             ra.get("PPT LIMIT APU", 0), ra.get("THM LIMIT CORE", 0))), paint))
+    live = p.get("ra_live") or {}
+    if live:
+        lines.append(_row("live", paint("90", "slow %.1f · fast %.1f · apu %.1f · stapm %.1f W" % (
+            live.get("PPT VALUE SLOW", 0), live.get("PPT VALUE FAST", 0),
+            live.get("PPT VALUE APU", 0), live.get("STAPM VALUE", 0))), paint))
+        for kind in ("TDC", "EDC"):     # one row each: both on one line pass 60 columns
+            lines.append(_row(kind.lower(), paint("90", "vdd %.1f/%g · soc %.1f/%g A" % (
+                live.get(kind + " VALUE VDD", 0), ra.get(kind + " LIMIT VDD", 0),
+                live.get(kind + " VALUE SOC", 0), ra.get(kind + " LIMIT SOC", 0))), paint))
     d = {"nvidia": "nvidia (active)", "vfio-pci": "vfio-pci (off)"}.get(p["dgpu"], p["dgpu"])
     lines.append(_row("gpu", "dGPU %s · iGPU dpm %s" % (d or "none", p["dpm"] or "?"), paint))
     if p["bat_pct"] is not None:
@@ -1161,7 +1188,8 @@ def _power_json(p):
     return {"cpu_pkg_w": None if p["pkg_w"] is None else round(p["pkg_w"], 2),
             "governor": p["gov"], "max_mhz": p["fmax"] and p["fmax"] // 1000,
             "boost": p["boost"], "igpu_dpm": p["dpm"], "dgpu_driver": p["dgpu"],
-            "limits": {k: round(v, 1) for k, v in p["ra"].items()}}
+            "limits": {k: round(v, 1) for k, v in p["ra"].items()},
+            "limits_live": {k: round(v, 1) for k, v in (p.get("ra_live") or {}).items()}}
 
 
 def _battery_json(p):
@@ -1629,6 +1657,11 @@ def _tui_power_rows(p):
     ghz = "%.2f GHz" % (p["fmax"] / 1e6) if p["fmax"] else "?"
     rows.append(("cpu", None, [("", "%s · %s · " % (p["gov"], ghz)),
                                (GREEN, "boost on") if p["boost"] else (YELLOW, "boost off")]))
+    live = p.get("ra_live") or {}
+    if live:
+        rows.append(("tdc", None, [("90", "vdd %.1f/%g · soc %.1f/%g A" % (
+            live.get("TDC VALUE VDD", 0), ra.get("TDC LIMIT VDD", 0),
+            live.get("TDC VALUE SOC", 0), ra.get("TDC LIMIT SOC", 0)))]))
     dgpu = {"nvidia": "nvidia (active)", "vfio-pci": "vfio-pci (off)"}.get(p["dgpu"], p["dgpu"])
     rows.append(("gpu", None, [("", "%s · iGPU %s" % (dgpu or "none", p["dpm"] or "?"))]))
     return rows
@@ -3688,6 +3721,12 @@ def cmd_doctor(_args):
     if lim:
         line("OK", "ryzen_smu", "STAPM %g W / Tctl %g C" % (
             lim.get("STAPM LIMIT", 0), lim.get("THM LIMIT CORE", 0)))
+        live = pm_live_values()
+        if live:
+            line("OK", "SMU live", "PPT fast %.1f W · TDC VDD %.1f/%g A · EDC VDD %.1f/%g A" % (
+                live.get("PPT VALUE FAST", 0), live.get("TDC VALUE VDD", 0),
+                lim.get("TDC LIMIT VDD", 0), live.get("EDC VALUE VDD", 0),
+                lim.get("EDC LIMIT VDD", 0)))
     else:
         line("FAIL", "ryzen_smu", "PM table unreadable (%s)" % PM_TABLE)
 
