@@ -5,6 +5,7 @@ sudo omenctl tui                             # live view with fan sliders
 sudo omenctl status -w                       # live fans, power and battery
 sudo omenctl status --json                   # the same, for scripts
 sudo omenctl profile auto|quiet|eco|perf     # power mode
+sudo omenctl tune perf stapm=45 slow=45      # change a profile's limits
 sudo omenctl fan cpu|gpu|all 40|auto         # manual fan speed, in %
 sudo omenctl curve cpu|gpu                   # edit a fan curve
 sudo omenctl start|stop|restart              # the fan daemon
@@ -29,6 +30,51 @@ modes set the clocks, boost, power preference and GPU, and leave the CPU watt
 limits to HP's firmware.
 
 `sudo omenctl profile perf -n` shows what a mode would change without doing it.
+
+## Tune the profiles
+
+Three profiles sit behind the four modes:
+
+| Profile | Used by |
+|---|---|
+| `perf` | mode `perf` |
+| `ac` | modes `auto` and `quiet`, plugged in |
+| `battery` | mode `eco`, and `auto` or `quiet` on battery |
+
+```sh
+sudo omenctl tune                                  # show them all
+sudo omenctl tune perf slow=45 stapm=45 fast=55    # change some values
+sudo omenctl tune battery cpu=2000 -n              # check, change nothing
+sudo omenctl tune perf reset                       # back to the built-in values
+```
+
+| Setting | Meaning | Accepted |
+|---|---|---|
+| `slow`, `stapm` | sustained CPU package power | 8 to 80 W |
+| `fast` | short peak power, never below the two above | 8 to 80 W |
+| `apu` | APU-only limit, [no effect in `perf` on the 5800H](research/power-limits.md#what-does-nothing) | 8 to 80 W |
+| `tctl` | temperature the CPU throttles at | 60 to 95 °C |
+| `cpu` | highest CPU clock | 1200 to 6500 MHz, or `max` |
+| `gpu` | NVIDIA clock range | like `500-1800` MHz, or `max` |
+
+Change `slow` and `stapm` together: the lower one decides.
+
+The change is saved in `/etc/omenctl/profiles.json` and applied at once if that
+profile is in use. The CPU values are read back, and omenctl tells you if one did not
+take. GPU clocks are not read back.
+
+Nothing above the built-in `perf` values (54 W, 65 W peak, 90 °C) was tested, so
+omenctl prints a note when you go there. The upper bounds are omenctl's own, not
+what your laptop can cool. TDC and EDC, the current limits, are never changed.
+
+You can edit the file by hand too. It uses the same names, and an invalid file is
+ignored as a whole:
+
+```json
+{"version": 1, "perf": {"slow": 45, "stapm": 45, "fast": 55, "gpu": "500-1800"}}
+```
+
+Run `sudo omenctl profile perf` (or your mode) to apply it.
 
 ## Fan curves
 

@@ -4,7 +4,7 @@
 
 # omenctl
 
-**Fan curves and power modes for HP OMEN laptops, from the terminal.**
+**The tuning tool for HP OMEN laptops: CPU power limits, GPU clocks and fan curves.**
 
 [![test](https://github.com/ismail-bahloul/omenctl/actions/workflows/test.yml/badge.svg)](https://github.com/ismail-bahloul/omenctl/actions/workflows/test.yml)
 [![release](https://img.shields.io/github/v/release/ismail-bahloul/omenctl)](https://github.com/ismail-bahloul/omenctl/releases/latest)
@@ -15,10 +15,20 @@
 
 </div>
 
-- **Your own fan curves**, with a live editor and a steeper curve for `perf`.
-- **Four power modes**: `auto`, `quiet`, `eco`, `perf`. They survive reboots, sleep and firmware resets.
-- **Fails safe**: if omenctl stops or crashes, the laptop takes its fans back.
-- **Scriptable**: one Python file, a JSON status, no window to keep open.
+omenctl is for people who want to choose the numbers: how many watts the CPU may
+draw, how hot it may run, how fast the GPU clocks, and when the fans speed up. It
+checks that the CPU limits really took, and puts them back when the firmware
+changes them.
+
+- **Real power limits.** STAPM, PPT fast, PPT slow and Tctl, set in the CPU's power
+  controller (SMU) and read back after every write.
+- **Profiles you can tune.** `omenctl tune perf stapm=45 slow=45 fast=55`, saved and
+  applied at once.
+- **Limits that stay.** A watcher re-applies your mode after sleep, a power source
+  change or a firmware reset.
+- **Your own fan curves.** A live editor, and a steeper curve for `perf`.
+- **Live numbers.** Watts and amps next to their limits, in the terminal or as JSON.
+- **Fails safe.** If omenctl stops or crashes, the laptop takes its fans back.
 
 ## Install
 
@@ -27,43 +37,64 @@ yay -S omenctl            # Arch Linux
 sudo ./install.sh         # any other distribution with systemd
 ```
 
-Then see what your laptop supports, and pick a mode:
+Then see what your laptop supports, pick a mode, and tune it:
 
 ```sh
-sudo omenctl probe
-sudo omenctl profile auto
-sudo omenctl tui
+sudo omenctl probe                           # what works here, what is missing
+sudo omenctl profile perf                    # auto, quiet, eco or perf
+sudo omenctl tune perf stapm=45 slow=45      # your own limits
+sudo omenctl tui                             # live view
 ```
 
 Enabling the services, requirements and removal: [Install](docs/install.md).
 There is a [Windows](docs/windows.md) version too.
 
+## What it uses
+
+omenctl is one Python file on top of tools that each do one thing well. Without
+one of them, only its row stops working.
+
+| Tuned | Through |
+|---|---|
+| CPU watts and Tctl (AMD) | [`ryzenadj`](https://github.com/FlyGoat/RyzenAdj) to write, the `ryzen_smu` kernel module to read back |
+| CPU clocks, boost, energy preference | the kernel's `cpufreq` |
+| NVIDIA clocks | `nvidia-smi` |
+| Fans | the embedded controller (EC), through the kernel's `ec_sys` |
+| Wi-Fi power saving | `iw` |
+
+No undervolting: the 5800H refuses it.
+[What was tried](docs/research/power-limits.md).
+
 ## Supported laptops
 
-| Laptop | Fans | Power modes |
+| Laptop | Power limits and clocks | Fans |
 |---|---|---|
-| OMEN 15-en1xxx (board `88D2`) | ✅ verified | ✅ verified |
-| Other OMEN and Victus, AMD | 🧪 after `omenctl calibrate` | 🧪 should work |
-| Other OMEN and Victus, Intel | 🧪 after `omenctl calibrate` | 🧪 without CPU watt limits |
-| OMEN MAX 16 (2025) | ⛔ stays with HP's firmware | 🧪 same as above |
+| OMEN 15-en1xxx (board `88D2`) | Verified | Verified |
+| Other OMEN and Victus, AMD | Should work, needs testers | After `omenctl calibrate`, needs testers |
+| Other OMEN and Victus, Intel | Clocks only, no CPU watts | After `omenctl calibrate`, needs testers |
+| OMEN MAX 16 (2025) | As above, for its CPU | Blocked, HP's firmware keeps them |
 
-🧪 needs testers. `calibrate` only reads until you add `--run`:
-[how it works](docs/laptops.md).
+`calibrate` only reads until you add `--run`: [how it works](docs/laptops.md). The
+built-in limits were tuned on a Ryzen 7 5800H with an RTX 3070, so check them
+before you use `perf` on another laptop.
+
+## Is it for you?
+
+Yes, if you want to set exact limits from a terminal or a script and see whether
+they hold. If you want a window, keyboard lighting or GPU switching, use
+[Ohman](https://github.com/P4R1H/Ohman). Never run both at once: they write the
+same fans.
 
 ## Documentation
 
 | | |
 |---|---|
 | [Install](docs/install.md) | packages, source, services, uninstall |
-| [Usage](docs/usage.md) | commands, modes, fan curves |
+| [Usage](docs/usage.md) | commands, modes, tuning, fan curves |
 | [Laptops](docs/laptops.md) | calibrate and report your model |
 | [Windows](docs/windows.md) | setup and limits |
 | [Safety](docs/research/safety.md) | what happens when something goes wrong |
 | [Research](docs/research/README.md) | the measurements behind every register |
-
-Want a window, keyboard lighting or GPU switching? Use
-[Ohman](https://github.com/P4R1H/Ohman) instead, never both at once: they write
-the same fans.
 
 ## License
 

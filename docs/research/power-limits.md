@@ -12,7 +12,8 @@ and that is measured, not assumed: see the negative result in
 
 ## Profiles, in numbers
 
-The values below are the targets the profiles write. `ryzenadj` units are mW;
+The values below are the built-in targets. [`omenctl tune`](../usage.md#tune-the-profiles)
+changes them, and the read-back follows. `ryzenadj` units are mW;
 frequencies are kHz.
 
 | Profile | STAPM | PPT fast | PPT slow | PPT APU | Tctl | Max freq | dGPU |
@@ -95,10 +96,10 @@ The BIOS exposes AMD CBS menus, but the HP EC overwrites the power values; the
 
 So, on this machine:
 
-- ✅ write STAPM / PPT-fast / PPT-slow / Tctl;
-- ✅ read what the SMU is doing;
-- 🔴 CPU undervolt, Curve Optimizer, voltage;
-- 🔴 dGPU power limit (vBIOS refusal, see [`dgpu.md`](dgpu.md)).
+- yes: write STAPM / PPT-fast / PPT-slow / Tctl;
+- yes: read what the SMU is doing;
+- no: CPU undervolt, Curve Optimizer, voltage;
+- no: dGPU power limit (vBIOS refusal, see [`dgpu.md`](dgpu.md)).
 
 ## What does nothing
 
