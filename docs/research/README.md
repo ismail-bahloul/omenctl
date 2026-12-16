@@ -16,9 +16,10 @@ The machine:
 | BIOS | AMI F.30 |
 | OS | CachyOS, kernel 7.3, Wayland / KDE |
 
-Fan control is verified on `88D2` only. CPU limits, battery and dGPU are more
-portable, but the EC offsets are not. Copying this map to another OMEN without
-measuring it first is the fastest way to freeze the fans.
+This map is verified on `88D2` only. CPU limits, battery and dGPU are more portable,
+but the EC offsets are not. Copying this map to another OMEN without measuring it
+first is the fastest way to freeze the fans. That is what
+[`omenctl calibrate`](../laptops.md) is for.
 
 ## Why it is next to the code
 
