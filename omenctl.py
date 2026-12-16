@@ -72,7 +72,7 @@ except ImportError:          # Windows: no syslog; it becomes a no-op
     syslog = _NullSyslog()
 import time
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 IS_WIN = os.name == "nt"
 if IS_WIN:
