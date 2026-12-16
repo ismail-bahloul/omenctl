@@ -824,20 +824,22 @@ def _lab(r, g, b):
     return 116 * y - 16, 500 * (x - y), 200 * (y - z)
 
 
+def _xterm_rgb(i):
+    """(r, g, b) of an xterm-256 index from 16 up: the colour cube, then the greys."""
+    if i >= 232:
+        return (8 + 10 * (i - 232),) * 3
+    steps, n = (0, 95, 135, 175, 215, 255), i - 16
+    return steps[n // 36], steps[n // 6 % 6], steps[n % 6]
+
+
 def _hex_256(h):
     """Nearest-looking xterm-256 index (16-255) for a #rrggbb colour: plain RGB distance
     would trade a saturated accent for a grey-blue that merely has closer channels."""
     h = h.lstrip("#")
     want = _lab(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    steps = (0, 95, 135, 175, 215, 255)
     best = (float("inf"), 16)
     for i in range(16, 256):
-        if i < 232:
-            n = i - 16
-            rgb = steps[n // 36], steps[n // 6 % 6], steps[n % 6]
-        else:
-            rgb = (8 + 10 * (i - 232),) * 3
-        d = sum((p - q) ** 2 for p, q in zip(want, _lab(*rgb)))
+        d = sum((p - q) ** 2 for p, q in zip(want, _lab(*_xterm_rgb(i))))
         if d < best[0]:
             best = (d, i)
     return best[1]
@@ -1625,8 +1627,11 @@ def init_pairs():
     if curses.COLORS >= 256:
         codes = {_code_index(c) for c in (GREEN, YELLOW, ORANGE, RED, BLUE, PURPLE, MUTED, OUTLINE)}
         for i, code in enumerate(sorted(c for c in codes if c is not None), start=8):
-            if curses.COLORS > 256 and code in THEME_EXACT:   # true colour: the real value
-                curses.init_pair(i, int(THEME_EXACT[code].lstrip("#"), 16), -1)
+            if curses.COLORS > 256:
+                # true colour: curses takes 0xRRGGBB here, so a palette number must be
+                # converted too (114 as it is would be #000072, a near-black blue)
+                exact = THEME_EXACT.get(code) or "%02x%02x%02x" % _xterm_rgb(code)
+                curses.init_pair(i, int(exact.lstrip("#"), 16), -1)
                 pairs[code] = i
             else:                                  # 256 colours: the nearest entry
                 real = _hex_256(THEME_EXACT[code]) if code >= 256 else code

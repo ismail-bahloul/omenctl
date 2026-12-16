@@ -137,6 +137,36 @@ def code_test():
     print("PASS  colliding theme colours keep distinct codes")
 
 
+def pairs_test():
+    """Without a theme, the built-in colours look the same in 256 and true colour."""
+    import types
+    old_curses, old_exact = sys.modules.get("curses"), dict(oc.THEME_EXACT)
+    oc.THEME_EXACT.clear()
+    try:
+        drawn = {}
+        for colors in (256, 1 << 24):
+            made = {}
+            sys.modules["curses"] = types.SimpleNamespace(
+                COLORS=colors, init_pair=lambda i, fg, bg: made.__setitem__(i, fg))
+            pairs = oc.init_pairs()
+            drawn[colors] = {c: made[pairs[c]] for c in pairs if c >= 16}
+        assert drawn[256] == {c: c for c in drawn[256]} and len(drawn[256]) == 6
+        assert drawn[1 << 24] == {114: 0x87d787, 221: 0xffd75f, 214: 0xffaf00,
+                                  203: 0xff5f5f, 39: 0x00afff, 111: 0x87afff}, drawn
+        oc.THEME_EXACT[114] = "#31C193"                   # a theme colour stays exact
+        pairs = oc.init_pairs()
+        assert made[pairs[114]] == 0x31c193
+    finally:
+        oc.THEME_EXACT.clear()
+        oc.THEME_EXACT.update(old_exact)
+        if old_curses is None:
+            sys.modules.pop("curses", None)
+        else:
+            sys.modules["curses"] = old_curses
+    assert all(oc._hex_256("#%02x%02x%02x" % oc._xterm_rgb(i)) == i for i in (16, 39, 114, 203, 240))
+    print("PASS  built-in colours are the same in 256 and true colour")
+
+
 def curve_test():
     """Curve validation, the save/load round-trip, and the perf curves."""
     import json
@@ -515,6 +545,7 @@ def main():
     theme_test()
     harmony_test()
     code_test()
+    pairs_test()
     curve_test()
     graph_test()
     gauge_test()
