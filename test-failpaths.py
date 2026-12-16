@@ -27,6 +27,15 @@ open(oc.MODE_FILE, "w").write("auto\n")
 oc.sd_notify = lambda msg: None
 time.sleep = lambda s: None
 
+# The clean stop only writes to an EC omenctl knows: be the 88D2 everywhere,
+# on a CI runner or on another laptop too.
+DMI = tempfile.mkdtemp()
+for name, value in (("product_name", oc.SUPPORTED_PRODUCT), ("board_name", "88D2")):
+    with open(os.path.join(DMI, name), "w") as f:
+        f.write(value + "\n")
+os.environ["OMENCTL_DMI_DIR"] = DMI
+oc.MAP_IN_USE = tempfile.mktemp()
+
 
 class FakeRig:
     """The 4 setpoint/readback bytes 0x2C..0x2F live in memory; writes stick."""
