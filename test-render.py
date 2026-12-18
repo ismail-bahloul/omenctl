@@ -553,8 +553,8 @@ def log_test():
     import types
 
     def sample(cpu, gpu, regs=REGS, rpms=RPMS, **power):
-        return {"cpu": cpu, "gpu": gpu, "regs": regs, "rpms": rpms,
-                "power": dict(POWER, **power)}
+        return {"cpu": cpu, "gpu": gpu, "regs": regs, "rpms": rpms, "manual": {},
+                "power": dict(POWER, ra_live={}, **power)}
 
     cool = oc.log_line(sample(42.0, 38.0), oc._color(False), "09:00:00")
     hot = oc.log_line(sample(91.0, 100.0, regs=[255, 255, 255, 255], rpms=[5200, None],
@@ -603,6 +603,15 @@ def log_test():
             assert rc == 0 and "\x1b" not in text, (kw, repr(text))
             rows = text.splitlines()
             assert [r[10:19] for r in rows] == ["CPU  51°C", "CPU  52°C", "CPU  53°C"], rows
+        # --json -l: a JSON object a line, and Ctrl-C ends it without a traceback
+        import json
+        oc.time.sleep = stop_after(2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc.cmd_status(types.SimpleNamespace(json=True, watch=False, log=True,
+                                                     gpu_offset=3.0))
+        rows = [json.loads(r) for r in out.getvalue().splitlines()]
+        assert rc == 0 and [r["fans"]["cpu"]["temp_c"] for r in rows] == [51.0, 52.0], rows
     finally:
         oc.model_supported, oc.Monitor, oc.load_theme, oc.time.sleep = old
     print("PASS  status --log (steady columns, markers, -w into a pipe)")

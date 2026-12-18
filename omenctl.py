@@ -1485,19 +1485,19 @@ def status_degraded(args):
                            extender=None)
 
     if args.json:
-        while True:
-            p = sample_power()
-            print(json.dumps({
+        def as_json(p):
+            return json.dumps({
                 "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
-                "fans": {}, "power": _power_json(p), "battery": _battery_json(p)}),
-                flush=True)
-            if not args.watch and not args.log:
-                return 0
-            time.sleep(1)
+                "fans": {}, "power": _power_json(p), "battery": _battery_json(p)})
+        if args.watch or args.log:
+            return status_log(sample_power, lambda p, _stamp: as_json(p))
+        print(as_json(sample_power()))
+        return 0
     tty = sys.stdout.isatty()
     paint = _color(tty and "NO_COLOR" not in os.environ)
     if args.log or (args.watch and not tty):   # a pipe or a file gets lines, not redraws
-        return status_log(lambda: {"power": sample_power()}, paint)
+        return status_log(lambda: {"power": sample_power()},
+                          lambda d, stamp: log_line(d, paint, stamp))
     if args.watch:
         sys.stdout.write("\033[?1049h\033[?25l")        # alt screen, hide cursor
     try:
@@ -1547,14 +1547,16 @@ def log_line(d, paint, clock):
     return "  ".join(parts)
 
 
-def status_log(sample, paint):
-    """Print log_line() once a second until Ctrl-C, or until the reader goes away
-    (`| head`). The pace counts the time a sample takes, so the clock stays steady."""
+def status_log(sample, line):
+    """Print line(sample(), "HH:MM:SS") once a second until Ctrl-C, or until the reader
+    goes away (`| head`). The next sample starts just after the next second, or at
+    once when a slow one ran past it: every line has its own second, with no gap."""
     try:
         while True:
-            start = time.monotonic()
-            print(log_line(sample(), paint, time.strftime("%H:%M:%S")), flush=True)
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
+            start = time.time()
+            print(line(sample(), time.strftime("%H:%M:%S", time.localtime(start))),
+                  flush=True)
+            time.sleep(max(0.0, int(start) + 1.02 - time.time()))
     except KeyboardInterrupt:
         return 0
     except BrokenPipeError:
@@ -1570,16 +1572,16 @@ def cmd_status(args):
         return status_degraded(args)
     mon = Monitor(args.gpu_offset)
     if args.json:
-        while True:
-            print(json.dumps(state_json(mon.sample())), flush=True)
-            if not args.watch and not args.log:
-                return 0
-            time.sleep(1)
+        if args.watch or args.log:
+            return status_log(mon.sample, lambda d, _stamp: json.dumps(state_json(d)))
+        print(json.dumps(state_json(mon.sample())))
+        return 0
     load_theme()
     tty = sys.stdout.isatty()
     paint = _color(tty and "NO_COLOR" not in os.environ)
     if args.log or (args.watch and not tty):   # a pipe or a file gets lines, not redraws
-        return status_log(mon.sample, paint)
+        return status_log(mon.sample,
+                          lambda d, stamp: log_line(d, paint, stamp))
     if args.watch:
         sys.stdout.write("\033[?1049h\033[?25l")        # alt screen, hide cursor
     try:
