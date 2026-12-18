@@ -3,6 +3,7 @@
 ```sh
 sudo omenctl tui                             # live view with fan sliders
 sudo omenctl status -w                       # live fans, power and battery
+sudo omenctl status -l                       # the same, one line a second, kept on screen
 sudo omenctl status --json                   # the same, for scripts
 sudo omenctl profile auto|quiet|eco|perf     # power mode
 sudo omenctl tune perf stapm=45 slow=45      # change a profile's limits
@@ -83,6 +84,20 @@ reports it. Reading this never wakes the card, and the power modes leave a sleep
 alone. `sleep disabled` in `doctor` means that the system keeps it awake even when
 idle (`power/control` is `on`). omenctl does not change that setting: see
 [the dGPU notes](research/dgpu.md) for what it saves and what it costs.
+
+## A log of a run
+
+`sudo omenctl status -l` prints one line a second and keeps the old ones, so you can
+scroll back through a game or a benchmark and see when the CPU got hot, the watts
+dropped or the fans sped up:
+
+```
+14:02:11  CPU  78°C   52% 3900 rpm  GPU  64°C   40% 2100 rpm  pkg 41.2/54 W  perf ac  bat 87%
+```
+
+A `!` marks 85 °C and above, and `auto` a fan the laptop drives itself. Into a pipe
+or a file (`| tee run.log`), `status -w` gives these lines too, without colours.
+`--json` gives every value, a line a second as well.
 
 ## Fan curves
 

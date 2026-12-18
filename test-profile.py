@@ -410,7 +410,7 @@ def degraded_status_test():
     try:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = oc.cmd_status(SimpleNamespace(json=True, watch=False, gpu_offset=3.0))
+            rc = oc.cmd_status(SimpleNamespace(json=True, watch=False, log=False, gpu_offset=3.0))
         data = json.loads(out.getvalue())
         assert rc == 0, out.getvalue()
         assert data["fans"] == {}, data
@@ -420,11 +420,26 @@ def degraded_status_test():
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = oc.cmd_status(SimpleNamespace(json=False, watch=False, gpu_offset=3.0))
+            rc = oc.cmd_status(SimpleNamespace(json=False, watch=False, log=False, gpu_offset=3.0))
         text = out.getvalue()
         assert rc == 0, text
         assert "power only" in text and "Power" in text, text
         assert "Thermal" not in text, text   # no fan section at all
+
+        # -w into a pipe: power-only lines, no screen redraws
+        def stop(_):
+            raise KeyboardInterrupt
+        old_sleep, oc.time.sleep = oc.time.sleep, stop
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = oc.cmd_status(SimpleNamespace(json=False, watch=True, log=False,
+                                                   gpu_offset=3.0))
+        finally:
+            oc.time.sleep = old_sleep
+        text = out.getvalue()
+        assert rc == 0 and "\x1b" not in text, repr(text)
+        assert len(text.splitlines()) == 1 and "pkg" in text and "CPU" not in text, text
     finally:
         (oc.model_supported, oc.PkgPower, oc.pm_limit_values,
          oc.power_state, oc.Monitor) = old

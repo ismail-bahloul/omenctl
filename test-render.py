@@ -545,6 +545,69 @@ def editor_test():
     print("PASS  curve view (bounds, leaving, save, reset, mouse, layout)")
 
 
+def log_test():
+    """`status --log`: one line per sample with steady columns, and `status -w` into
+    a pipe gives those lines instead of screen redraws."""
+    import contextlib
+    import io
+    import types
+
+    def sample(cpu, gpu, regs=REGS, rpms=RPMS, **power):
+        return {"cpu": cpu, "gpu": gpu, "regs": regs, "rpms": rpms,
+                "power": dict(POWER, **power)}
+
+    cool = oc.log_line(sample(42.0, 38.0), oc._color(False), "09:00:00")
+    hot = oc.log_line(sample(91.0, 100.0, regs=[255, 255, 255, 255], rpms=[5200, None],
+                             pkg_w=None, ac=False, bat_pct=None),
+                      oc._color(False), "09:00:01")
+    assert cool.startswith("09:00:00  CPU  42°C   40% 2269 rpm  GPU  38°C   28% 1553 rpm"), cool
+    assert "pkg 18.0/28 W" in cool and "quiet ac" in cool and "bat 100%" in cool, cool
+    assert "CPU  91°C! auto 5200 rpm  GPU 100°C! auto    - rpm" in hot, hot
+    assert "pkg    -/28 W" in hot and "quiet bat" in hot and "bat " not in hot.split("quiet bat")[1], hot
+    # the columns hold still, so a run lines up when read back
+    assert cool.index("GPU") == hot.index("GPU") and cool.index("pkg") == hot.index("pkg")
+    painted = oc.log_line(sample(91.0, 38.0), oc._color(True), "09:00:02")
+    assert plain(painted) == oc.log_line(sample(91.0, 38.0), oc._color(False), "09:00:02")
+    assert "\x1b" in painted
+    power_only = oc.log_line({"power": POWER}, oc._color(False), "09:00:03")
+    assert power_only == "09:00:03  pkg 18.0/28 W  quiet ac  bat 100%", power_only
+
+    # `status -w > file`: lines without escapes, not the alt screen and its redraws
+    class FakeMonitor:
+        def __init__(self, gpu_offset):
+            self.n = 0
+
+        def sample(self):
+            self.n += 1
+            return sample(50.0 + self.n, 40.0)
+
+    def stop_after(n):
+        calls = []
+
+        def sleep(_):
+            calls.append(1)
+            if len(calls) >= n:
+                raise KeyboardInterrupt
+        return sleep
+
+    old = (oc.model_supported, oc.Monitor, oc.load_theme, oc.time.sleep)
+    oc.model_supported = lambda: (True, "OMEN", "88D2")
+    oc.Monitor, oc.load_theme = FakeMonitor, lambda: None
+    try:
+        for kw in ({"watch": True, "log": False}, {"watch": False, "log": True}):
+            oc.time.sleep = stop_after(3)
+            out = io.StringIO()              # not a terminal, like a pipe or a file
+            with contextlib.redirect_stdout(out):
+                rc = oc.cmd_status(types.SimpleNamespace(json=False, gpu_offset=3.0, **kw))
+            text = out.getvalue()
+            assert rc == 0 and "\x1b" not in text, (kw, repr(text))
+            rows = text.splitlines()
+            assert [r[10:19] for r in rows] == ["CPU  51°C", "CPU  52°C", "CPU  53°C"], rows
+    finally:
+        oc.model_supported, oc.Monitor, oc.load_theme, oc.time.sleep = old
+    print("PASS  status --log (steady columns, markers, -w into a pipe)")
+
+
 def main():
     checks = 0
     for width in (40, 60, 78, 92, 120):
@@ -575,6 +638,7 @@ def main():
     live_smu_test()
     tui_test()
     editor_test()
+    log_test()
     return 0
 
 

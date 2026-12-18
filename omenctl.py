@@ -1491,12 +1491,14 @@ def status_degraded(args):
                 "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
                 "fans": {}, "power": _power_json(p), "battery": _battery_json(p)}),
                 flush=True)
-            if not args.watch:
+            if not args.watch and not args.log:
                 return 0
             time.sleep(1)
     tty = sys.stdout.isatty()
     paint = _color(tty and "NO_COLOR" not in os.environ)
-    if args.watch and tty:
+    if args.log or (args.watch and not tty):   # a pipe or a file gets lines, not redraws
+        return status_log(lambda: {"power": sample_power()}, paint)
+    if args.watch:
         sys.stdout.write("\033[?1049h\033[?25l")        # alt screen, hide cursor
     try:
         while True:
@@ -1509,18 +1511,56 @@ def status_degraded(args):
             if not args.watch:
                 print("\n".join(lines))
                 return 0
-            if tty:
-                sys.stdout.write("\033[H" + "".join(l + "\033[K\n" for l in lines)
-                                 + "\033[J")
-            else:
-                print("\n".join(lines))
+            sys.stdout.write("\033[H" + "".join(l + "\033[K\n" for l in lines)
+                             + "\033[J")
             sys.stdout.flush()
             time.sleep(1)
     except KeyboardInterrupt:
         return 0
     finally:
-        if args.watch and tty:
+        if args.watch:
             sys.stdout.write("\033[?25h\033[?1049l")
+
+
+def log_line(d, paint, clock):
+    """One sample on one line, for `status --log` (and `status -w` into a pipe or a
+    file). The columns keep their width, so a run read back lines up like a table.
+    `d` is a Monitor sample; without "cpu" (a board with no verified fan map) the
+    line holds the power part only."""
+    parts = [paint("90", clock)]
+    if "cpu" in d:
+        for i, (name, temp) in enumerate((("CPU", d["cpu"]), ("GPU", d["gpu"]))):
+            reg, rpm = d["regs"][i], d["rpms"][i]
+            parts.append("%s %s %4s %4s rpm" % (
+                paint("1", name),
+                paint(_temp_code(temp), "%3.0f°C%s" % (temp, "!" if temp >= 85 else " ")),
+                "auto" if reg == RESET_VALUE else "%d%%" % reg,
+                "-" if rpm is None else rpm))
+    p = d["power"]
+    lim = p["ra"].get("STAPM LIMIT")
+    parts.append("pkg %s%s" % (
+        "   -" if p["pkg_w"] is None else paint("1", "%4.1f" % p["pkg_w"]),
+        paint("90", "/%g W" % lim if lim else " W")))
+    parts.append("%s %s" % (p["mode"], "ac" if p["ac"] else paint(YELLOW, "bat")))
+    if p["bat_pct"] is not None:
+        parts.append("bat %d%%" % p["bat_pct"])
+    return "  ".join(parts)
+
+
+def status_log(sample, paint):
+    """Print log_line() once a second until Ctrl-C, or until the reader goes away
+    (`| head`). The pace counts the time a sample takes, so the clock stays steady."""
+    try:
+        while True:
+            start = time.monotonic()
+            print(log_line(sample(), paint, time.strftime("%H:%M:%S")), flush=True)
+            time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
+    except KeyboardInterrupt:
+        return 0
+    except BrokenPipeError:
+        # the reader is gone: point stdout at nothing, so the exit flush stays quiet
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
 
 
 def cmd_status(args):
@@ -1532,13 +1572,15 @@ def cmd_status(args):
     if args.json:
         while True:
             print(json.dumps(state_json(mon.sample())), flush=True)
-            if not args.watch:
+            if not args.watch and not args.log:
                 return 0
             time.sleep(1)
     load_theme()
     tty = sys.stdout.isatty()
     paint = _color(tty and "NO_COLOR" not in os.environ)
-    if args.watch and tty:
+    if args.log or (args.watch and not tty):   # a pipe or a file gets lines, not redraws
+        return status_log(mon.sample, paint)
+    if args.watch:
         sys.stdout.write("\033[?1049h\033[?25l")        # alt screen, hide cursor
     try:
         while True:
@@ -1554,7 +1596,7 @@ def cmd_status(args):
     except KeyboardInterrupt:
         return 0
     finally:
-        if args.watch and tty:
+        if args.watch:
             sys.stdout.write("\033[?25h\033[?1049l")
 
 
@@ -4758,11 +4800,13 @@ def main():
     p.add_argument("--yes", action="store_true", help="with --run: do not ask")
     p.set_defaults(func=cmd_calibrate)
 
-    p = sub.add_parser("status", help="fans, power, battery (-w: live view)")
+    p = sub.add_parser("status", help="fans, power, battery (-w: live view, -l: a line a second)")
     p.add_argument("-w", "--watch", action="store_true",
                    help="refresh every second until Ctrl-C")
+    p.add_argument("-l", "--log", action="store_true",
+                   help="one line per second, kept in the scrollback (also -w into a pipe)")
     p.add_argument("--json", action="store_true",
-                   help="machine-readable output (one line per second with -w)")
+                   help="machine-readable output (one line per second with -w or -l)")
     p.add_argument("--gpu-offset", type=float, default=3.0, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_status)
 
