@@ -63,12 +63,27 @@ row the power limit held the clock at 1440-1485 MHz:
   (one run). omenctl does not offer it: it does not cool anything, and there is no
   ECC to report the errors.
 
-No wrong result and no Xid in these runs, but they lasted seconds: **+150 is not
-proven stable**, and temperatures were not compared. The offset survives
+That load is the favourable case. On 2026-12-25 a mix closer to real work (shader,
+matrix products, short bursts) ran for 4 minutes per row, averages of the end of
+each row:
+
+| Clock cap | Offset | Power | GPU | GPU fan |
+|---|---:|---:|---:|---:|
+| 1800 MHz | 0 | 82.5 W | 77.8 °C | 1545 rpm |
+| 1200 MHz | 0 | 76.3 W | 76.0 °C | 1924 rpm |
+| 1200 MHz | +50 | 73.8 W | 74.6 °C | 1924 rpm |
+
+So about 9 W and 3 °C for both together, with the fan one step higher and about 3 %
+less work done. The power limit already holds heavy loads near or below 1200 MHz,
+which leaves the cap little to do. The CPU stayed at its 85 °C limit throughout.
+
+**Only +50 passed a run of minutes** (7115 checked results, none wrong, no Xid), and
+no game was tried. +100 was stopped after two and a half minutes without a verdict,
+and +150 only ran for seconds at a time. The offset survives
 `--lock-gpu-clocks`, `--reset-gpu-clocks` and the end of the process that set it.
 Whether it survives `D3cold` was not tested.
 
-`omenctl tune ac gpu=500-1200 gpu_offset=100` sets both. The offset stops at
+`omenctl tune ac gpu=500-1200 gpu_offset=50` sets both. The offset stops at
 +150 because omenctl re-applies it at boot: an unstable one would come back after
 every crash.
 

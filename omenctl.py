@@ -3686,7 +3686,7 @@ examples:
   omenctl tune                          show every profile
   omenctl tune perf slow=45 stapm=45 fast=55 tctl=85
   omenctl tune battery cpu=2000 -n      check it, change nothing
-  omenctl tune ac gpu=500-1200 gpu_offset=100
+  omenctl tune ac gpu=500-1200 gpu_offset=50
   omenctl tune perf reset               back to the built-in values
 
 The CPU values and gpu_offset are read back after every apply. Watt limits need an AMD CPU.

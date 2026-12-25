@@ -14,7 +14,7 @@ Yes: works. Partial: limited or read-only. No: refused.
 | Save battery | `eco` / `battery` profile, dGPU clock lock | Yes |
 | Power the dGPU down | RTD3 / `D3cold` | Yes (not deterministic) |
 | Undervolt the CPU | none | No SMU refusal |
-| Undervolt the dGPU | `omenctl tune ac gpu=500-1200 gpu_offset=100` | Yes (Linux; test your own value) |
+| Undervolt the dGPU | `omenctl tune ac gpu=500-1200 gpu_offset=50` | Yes (Linux; test your own value) |
 | Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | Yes |
 | Change keyboard RGB | none | No |
 | Cap battery charging | BIOS: *Adaptive Battery Extender* (read-only from the OS) | Partial / no |
@@ -73,7 +73,7 @@ See [`battery.md`](battery.md).
 | Lock the GPU clock | Yes | `nvidia-smi --lock-gpu-clocks`; 80 W → 41 W at 1000 MHz |
 | Lock the memory clock | Yes | `nvidia-smi --lock-memory-clocks` |
 | Power limit | No | vBIOS refusal (greyed out on Windows too) |
-| Curve offsets | Yes on Linux | through NVML, not `nvidia-settings`: 5 to 6 W less at the same clock with +150 MHz. On Windows memory works, core has no effect |
+| Curve offsets | Yes on Linux | through NVML, not `nvidia-settings`: +50 MHz ran clean for 4 minutes and saves 2 to 3 W; +150 saved 5 to 6 W in short runs. On Windows memory works, core has no effect |
 | Voltage | No | not exposed; the offset above is the way to lower it |
 
 See [`dgpu.md`](dgpu.md).

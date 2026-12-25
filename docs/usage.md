@@ -67,7 +67,7 @@ you if one did not take. GPU clocks are not read back.
 
 `gpu_offset` makes the GPU run the same clocks at a lower voltage. It only saves
 heat together with a lower `gpu` range; alone, the card uses the margin to run
-faster ([numbers](research/dgpu.md#undervolt-an-nvml-offset-under-a-clock-cap)):
+faster. Expect a few degrees at most ([numbers](research/dgpu.md#undervolt-an-nvml-offset-under-a-clock-cap)):
 
 ```sh
 sudo omenctl tune ac gpu=500-1200 gpu_offset=50
