@@ -58,11 +58,11 @@ one of them, only its row stops working.
 |---|---|
 | CPU watts and Tctl (AMD) | [`ryzenadj`](https://github.com/FlyGoat/RyzenAdj) to write, the `ryzen_smu` kernel module to read back |
 | CPU clocks, boost, energy preference | the kernel's `cpufreq` |
-| NVIDIA clocks | `nvidia-smi` |
+| NVIDIA clocks and undervolt | `nvidia-smi`, and the driver's NVML library for the offset |
 | Fans | the embedded controller (EC), through the kernel's `ec_sys` |
 | Wi-Fi power saving | `iw` |
 
-No undervolting: the 5800H refuses it.
+No CPU undervolting: the 5800H refuses it.
 [What was tried](docs/research/power-limits.md).
 
 ## Supported laptops

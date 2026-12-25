@@ -7,11 +7,14 @@ accept the base-clock clamp. Run with:
 
     python3 test-profile.py
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import sys
 import tempfile
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("oc", os.path.join(HERE, "omenctl.py"))
@@ -127,10 +130,7 @@ def other_cpu_test():
 
 def tune_test():
     """profiles.json: what it changes, what it refuses, and what `tune` applies."""
-    import contextlib
-    import io
     import json
-    import types
 
     def put(text):
         with open(oc.PROFILE_FILE, "w") as f:
@@ -221,6 +221,82 @@ def tune_test():
     print("PASS  tune: settings, bounds, bad files, apply, reset, Intel")
 
 
+def gpu_offset_test():
+    """tune gpu_offset: bounds, order around the clocks, take-back, failures."""
+    old = {n: getattr(oc, n) for n in ("GPU_OFFSET_SET", "nvidia_ready", "verify_profile",
+                                       "wifi_iface", "igpu_dpm_path", "plog", "IS_WIN")}
+    oc.GPU_OFFSET_SET = marker = tempfile.mktemp()
+    oc.nvidia_ready, oc.verify_profile = lambda: True, lambda *a: []
+    oc.wifi_iface = oc.igpu_dpm_path = lambda: None
+    oc.plog = lambda msg: None
+
+    class Fake:
+        dry, rc = False, 0
+
+        def __init__(self):
+            self.calls = []
+
+        def write(self, path, value):
+            return True
+
+        def run(self, argv):
+            if argv[0] == "nvidia-smi":
+                self.calls.append(argv[1])
+            return 0
+
+        def run_text(self, argv):
+            assert argv[-2] == "gpu-offset", argv
+            self.calls.append(int(argv[-1]))
+            return self.rc, "Not Supported\n" if self.rc else ""
+
+    def put(text):
+        with open(oc.PROFILE_FILE, "w") as f:
+            f.write(text)
+
+    def apply(name, rc=0):
+        ops = Fake()
+        ops.rc = rc
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = oc.apply_profile(name, ops)
+        return ok, ops.calls, out.getvalue()
+    try:
+        assert apply("ac") == (True, ["-rmc", "-lgc"], apply("ac")[2]), "unused: NVML untouched"
+        put('{"ac": {"gpu": "500-1200", "gpu_offset": 100}}')
+        ok, calls, out = apply("ac")
+        assert ok and calls == ["-rmc", "-lgc", 100] and "offset +100" in out, (calls, out)
+        assert os.path.exists(marker)
+        ok, calls, _ = apply("perf")                # no offset there: taken back, and first
+        assert ok and calls == [0, "-rmc", "-lgc"] and not os.path.exists(marker), calls
+        assert apply("perf")[1] == ["-rmc", "-lgc"], "taken back once"
+
+        ok, calls, out = apply("ac", rc=1)
+        assert not ok and calls.count(100) == 2 and "Not Supported" in out, (calls, out)
+        ok, calls, _ = apply("perf", rc=1)
+        assert not ok and os.path.exists(marker), "a failed take-back is tried again"
+        assert apply("perf")[1][0] == 0 and not os.path.exists(marker)
+
+        oc.nvidia_ready = lambda: False
+        assert apply("ac")[:2] == (True, []), "a sleeping card is left alone"
+
+        for bad in ("151", "-15", "true", '"max"', "7.5"):
+            put('{"ac": {"gpu_offset": %s}}' % bad)
+            assert oc.load_tuning()[1], bad
+        os.unlink(oc.PROFILE_FILE)
+        oc.IS_WIN = True
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = oc.cmd_tune(types.SimpleNamespace(profile="ac", dry_run=True,
+                                                   settings=["gpu_offset=50"]))
+        assert rc == 2 and "Linux only" in err.getvalue(), err.getvalue()
+    finally:
+        for n, v in old.items():
+            setattr(oc, n, v)
+        for path in (marker, oc.PROFILE_FILE):
+            if os.path.exists(path):
+                os.unlink(path)
+    print("PASS  gpu_offset: bounds, order, take-back, failure, sleeping card, Windows")
+
+
 def target_test():
     old_mode, old_source = oc.read_mode, oc.source_profile
     oc.read_mode = lambda: "eco"
@@ -236,8 +312,6 @@ def target_test():
 
 def watcher_test():
     """What makes the watcher apply again, on a fake clock and fake limits."""
-    import contextlib
-    import io
     keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
     names = ("pm_limits", "pm_limit_values", "source_profile", "peek_mode", "read_mode",
              "apply_stored_mode", "time")
@@ -379,8 +453,6 @@ def capability_gate_test():
 def degraded_status_test():
     """On an unverified board, status shows power+monitoring and no fans,
     and never constructs a Monitor (which would open the EC Rig)."""
-    import contextlib
-    import io
     import json
     from types import SimpleNamespace
 
@@ -448,8 +520,6 @@ def degraded_status_test():
 
 def probe_test():
     """On an unverified board the probe reports power but no fan control."""
-    import contextlib
-    import io
     from types import SimpleNamespace
 
     old = (oc.model_supported, oc.pm_limit_values, oc.dgpu_pci,
@@ -516,6 +586,7 @@ def main():
     verify_test()
     other_cpu_test()
     tune_test()
+    gpu_offset_test()
     target_test()
     watcher_test()
     stored_mode_test()

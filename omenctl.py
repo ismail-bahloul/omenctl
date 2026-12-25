@@ -46,6 +46,7 @@ once.
 """
 import argparse
 import contextlib
+import ctypes
 try:
     import fcntl
 except ImportError:          # Windows: the named-mutex lock in omenwinrt is used
@@ -2756,8 +2757,12 @@ TUNE_LIMITS = {
     "apu": ("--apu-slow-limit", 1000, 8, 80, "W"),
     "tctl": ("--tctl-temp", 1, 60, 95, "C"),
 }
-TUNE_KEYS = tuple(TUNE_LIMITS) + ("cpu", "gpu")
-CPU_MHZ, GPU_MHZ = (1200, 6500), (0, 4000)
+TUNE_KEYS = tuple(TUNE_LIMITS) + ("cpu", "gpu", "gpu_offset")
+# The offset is re-applied at boot, so an unstable one would come back after every
+# crash: the ceiling is what was measured (docs/research/dgpu.md), not the +1000
+# the driver accepts.
+CPU_MHZ, GPU_MHZ, GPU_OFFSET_MHZ = (1200, 6500), (0, 4000), (0, 150)
+GPU_OFFSET_SET = "/run/omenctl.gpu-offset"  # exists while an offset of ours may be set
 BOOT_SEEN = "/run/omenctl.boot-seen"
 BOOST = "/sys/devices/system/cpu/cpufreq/boost"
 NO_TURBO = "/sys/devices/system/cpu/intel_pstate/no_turbo"     # Intel: inverted
@@ -2886,6 +2891,7 @@ def profile_values(p):
     out["cpu"] = ("max" if p["fmax"] >= FMAX_UNCAPPED and not p.get("capped")
                   else p["fmax"] // 1000)
     out["gpu"] = next((a[1].replace(",", "-") for a in p["nvidia"] if a[0] == "-lgc"), "max")
+    out["gpu_offset"] = p.get("gpu_offset", 0)
     return out
 
 
@@ -2904,7 +2910,9 @@ def parse_setting(key, value):
         if not GPU_MHZ[0] <= low <= high <= GPU_MHZ[1] or not high:
             raise ValueError("gpu: need %d <= low <= high <= %d MHz" % GPU_MHZ)
         return "%d-%d" % (low, high)
-    low, high, unit = CPU_MHZ + ("MHz",) if key == "cpu" else TUNE_LIMITS[key][2:]
+    low, high, unit = (CPU_MHZ + ("MHz",) if key == "cpu" else
+                       GPU_OFFSET_MHZ + ("MHz",) if key == "gpu_offset" else
+                       TUNE_LIMITS[key][2:])
     if not re.fullmatch(r"\d{1,5}", text, re.A) or not low <= int(text) <= high:
         raise ValueError("%s: need a whole number from %d to %d %s%s"
                          % (key, low, high, unit, ", or max" if key == "cpu" else ""))
@@ -2976,10 +2984,12 @@ def tuned_profile(name, changes=None):
         lock = (["-rgc"] if changes["gpu"] == "max"
                 else ["-lgc", changes["gpu"].replace("-", ",")])
         p["nvidia"] = [lock if a[0] == "-lgc" else a for a in p["nvidia"]]
+    p["gpu_offset"] = changes.get("gpu_offset", 0)
     v = profile_values(p)
-    p["label"] = "%d W / %d W peak / Tctl %d C / CPU %s / GPU %s MHz (tuned)" % (
+    p["label"] = "%d W / %d W peak / Tctl %d C / CPU %s / GPU %s MHz%s (tuned)" % (
         v["slow"], v["fast"], v["tctl"],
-        "max" if v["cpu"] == "max" else "%d MHz" % v["cpu"], v["gpu"])
+        "max" if v["cpu"] == "max" else "%d MHz" % v["cpu"], v["gpu"],
+        " offset +%d" % v["gpu_offset"] if v["gpu_offset"] else "")
     return p
 
 
@@ -3001,6 +3011,73 @@ def nvidia_ready():
     if dgpu_driver() != "nvidia":
         return False
     return dgpu_state() != "asleep"
+
+
+class ClockOffset(ctypes.Structure):
+    """nvmlClockOffset_v1_t"""
+    _fields_ = [("version", ctypes.c_uint), ("type", ctypes.c_uint),
+                ("pstate", ctypes.c_uint), ("mhz", ctypes.c_int),
+                ("lowest", ctypes.c_int), ("highest", ctypes.c_int)]
+
+
+def nvml_gpu_offset(pci, mhz):
+    """Shift the graphics V/F curve by `mhz` -> the offset the driver then reports.
+    RuntimeError says why not. nvidia-smi has no command for this before Rubin."""
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        get, put = nvml.nvmlDeviceGetClockOffsets, nvml.nvmlDeviceSetClockOffsets
+    except (OSError, AttributeError) as e:
+        raise RuntimeError("this NVIDIA driver has no clock offsets (%s)" % e) from None
+    nvml.nvmlErrorString.restype = ctypes.c_char_p
+
+    def check(rc):
+        if rc:
+            raise RuntimeError(nvml.nvmlErrorString(rc).decode())
+
+    def read():
+        check(get(gpu, ctypes.byref(info)))
+        return info.mhz
+
+    check(nvml.nvmlInit_v2())
+    try:
+        gpu = ctypes.c_void_p()
+        check(nvml.nvmlDeviceGetHandleByPciBusId_v2(pci.encode(), ctypes.byref(gpu)))
+        # type 0 = graphics, pstate 0 = P0, the one that runs under load
+        info = ClockOffset(version=ctypes.sizeof(ClockOffset) | 1 << 24)
+        if read() != mhz:
+            info.mhz = mhz
+            check(put(gpu, ctypes.byref(info)))
+            read()
+        return info.mhz
+    finally:
+        nvml.nvmlShutdown()
+
+
+def cmd_gpu_offset(args):
+    """Internal, see apply_gpu_offset."""
+    try:
+        got = nvml_gpu_offset(dgpu_pci() or "", args.mhz)
+    except RuntimeError as e:
+        print(e)
+        return 1
+    print("%+d MHz" % got)
+    return 0 if got == args.mhz else 1
+
+
+def apply_gpu_offset(ops, mhz):
+    """-> problems. In a child process, like nvidia-smi: a stuck driver then costs a
+    timeout, not the watcher. Without an offset of ours to take back, 0 does
+    nothing: someone else's (LACT...) is not ours to clear."""
+    if not mhz and not os.path.exists(GPU_OFFSET_SET):
+        return []
+    if not ops.dry:
+        open(GPU_OFFSET_SET, "w").close()       # first: a crash must not lose track
+    rc, out = ops.run_text([sys.executable, os.path.abspath(__file__), "gpu-offset", str(mhz)])
+    if rc:
+        return ["gpu_offset %+d MHz not set: %s" % (mhz, out.strip() or "no answer")]
+    if not mhz and not ops.dry:
+        os.unlink(GPU_OFFSET_SET)
+    return []
 
 
 RYZENADJ_TO_PM = {
@@ -3154,10 +3231,15 @@ def apply_profile(name, ops, boost=True):
         ryzenadj = shutil.which("ryzenadj") or "/usr/bin/ryzenadj"
         if has_smu() and ops.run([ryzenadj] + p["ryzenadj"]) != 0:
             plog("WARN: ryzenadj %s failed" % name)
+        offset, offset_problems = p.get("gpu_offset", 0), []
         if nvidia_ready():
+            if not offset:              # before the clocks: never a higher cap with
+                offset_problems = apply_gpu_offset(ops, 0)      # the old offset
             for args in p["nvidia"]:
                 if ops.run(["nvidia-smi"] + args) != 0 and not ops.dry:
                     plog("WARN: nvidia-smi %s failed" % " ".join(args))
+            if offset:
+                offset_problems = apply_gpu_offset(ops, offset)
         if iface:
             if ops.run(["iw", "dev", iface, "set", "power_save", p["wifi_ps"]]) != 0 \
                     and not ops.dry:
@@ -3173,7 +3255,7 @@ def apply_profile(name, ops, boost=True):
 
         if ops.dry:
             break
-        problems = verify_profile(name, boost, iface)
+        problems = verify_profile(name, boost, iface) + offset_problems
         if not problems:
             break
         if attempt == 1:
@@ -3597,14 +3679,17 @@ settings:
   tctl          temperature the CPU throttles at, in C
   cpu           highest CPU clock in MHz, or max
   gpu           NVIDIA clock range in MHz, like 500-1800, or max
+  gpu_offset    NVIDIA undervolt: same clocks at a lower voltage, 0 to 150 MHz.
+                Try it under load first: too much crashes the driver (Linux)
 
 examples:
   omenctl tune                          show every profile
   omenctl tune perf slow=45 stapm=45 fast=55 tctl=85
   omenctl tune battery cpu=2000 -n      check it, change nothing
+  omenctl tune ac gpu=500-1200 gpu_offset=100
   omenctl tune perf reset               back to the built-in values
 
-The CPU values are read back after every apply. Watt limits need an AMD CPU.
+The CPU values and gpu_offset are read back after every apply. Watt limits need an AMD CPU.
 """
 
 
@@ -3648,6 +3733,8 @@ def cmd_tune(args):
                     raise ValueError("%r: write settings as name=value, or just reset" % item)
                 if key in TUNE_LIMITS and not IS_WIN and not has_smu():
                     raise ValueError("%s: watt and Tctl limits need an AMD CPU" % key)
+                if key == "gpu_offset" and IS_WIN:
+                    raise ValueError("gpu_offset: Linux only")
                 given[key] = value
             mine = check_settings(name, dict(tuning.get(name, {}), **given))
     except ValueError as e:
@@ -4861,6 +4948,9 @@ def main():
     p = sub.add_parser("supervise")
     p.add_argument("--gpu-offset", type=float, default=3.0, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_supervise)
+    p = sub.add_parser("gpu-offset")
+    p.add_argument("mhz", type=int, choices=range(GPU_OFFSET_MHZ[0], GPU_OFFSET_MHZ[1] + 1))
+    p.set_defaults(func=cmd_gpu_offset)
     p = sub.add_parser("reset")
     p.add_argument("--raw", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_reset)

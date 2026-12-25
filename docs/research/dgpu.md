@@ -5,7 +5,7 @@ driver `615.71.09`, on a Wayland session where the `amdgpu` iGPU drives the
 display. The MUX is not offered (`hp-wmi/gpu_mux_mode` returns `EINVAL`), so all
 external connectors are wired to the NVIDIA.
 
-## Clock locking: the one lever that works
+## Clock locking: the main lever
 
 `nvidia-smi --lock-gpu-clocks` does exactly what it says, and the driver picks
 the voltage that goes with it. Measured under load:
@@ -29,10 +29,48 @@ power.
 
 - `nvidia-smi -pl` → *"Changing power management limit is not supported for
   GPU"*. A 1-100 W range is advertised, but it is not enforced.
-- Curve offsets (`GPUGraphicsClockOffset…`) exist for reading, but writes are
-  refused: no Coolbits, Wayland session.
-- Voltage and the V/F curve are not exposed. This is an **underclock**, not an
-  **undervolt**.
+- The `nvidia-settings` curve offsets (`GPUGraphicsClockOffset…`) can be read, but
+  writes are refused: no Coolbits, Wayland session. NVML takes them, see below.
+- The voltage itself is not exposed. On its own, a clock lock is an
+  **underclock**, not an **undervolt**.
+
+## Undervolt: an NVML offset under a clock cap
+
+Measured on 2026-12-24 with driver `620.85.02`. `nvmlDeviceSetClockOffsets` (root,
+no Coolbits, works on Wayland) shifts the voltage/frequency curve: the same clock
+then runs at a lower voltage. The driver advertises -1000 to +1000 MHz for the
+core and -2000 to +6000 for the memory. That is a range, not a promise of
+stability. `nvidia-smi` has no command for it on this card.
+
+A shader load at 100 %, averages of two alternated 4 s runs per row. In the first
+row the power limit held the clock at 1440-1485 MHz:
+
+| Clock cap | Offset | Power | Speed |
+|---|---:|---:|---:|
+| 1500 MHz | 0 | 94.7 W | 100 % |
+| 1500 MHz | +150 | 88.1 W | 99 % |
+| 1200 MHz | 0 | 79.1 W | 97 % |
+| 1200 MHz | +150 | 74.3 W | 95 % |
+
+- **The cap does most of the work**, the offset adds 5 to 6 W. This load depends
+  little on the clock: others lose more speed under a cap.
+- **Without a cap low enough, the offset saves nothing.** At the power limit the
+  card turns the margin into clock: matrix products went from 6804 to 7252 GFLOPS
+  (+6.6 %, three alternated runs) at the same 95 W.
+- **At 900 MHz it does nothing** (79.1 W against 79.4 W), probably because the
+  voltage is already at its floor.
+- A memory offset of +1000 gave 6501 MHz instead of 6001 and +8.5 % copy bandwidth
+  (one run). omenctl does not offer it: it does not cool anything, and there is no
+  ECC to report the errors.
+
+No wrong result and no Xid in these runs, but they lasted seconds: **+150 is not
+proven stable**, and temperatures were not compared. The offset survives
+`--lock-gpu-clocks`, `--reset-gpu-clocks` and the end of the process that set it.
+Whether it survives `D3cold` was not tested.
+
+`omenctl tune ac gpu=500-1200 gpu_offset=100` sets both. The offset stops at
++150 because omenctl re-applies it at boot: an unstable one would come back after
+every crash.
 
 ## D3cold with the driver loaded
 

@@ -57,12 +57,25 @@ sudo omenctl tune perf reset                       # back to the built-in values
 | `tctl` | temperature the CPU throttles at | 60 to 95 °C |
 | `cpu` | highest CPU clock | 1200 to 6500 MHz, or `max` |
 | `gpu` | NVIDIA clock range | like `500-1800` MHz, or `max` |
+| `gpu_offset` | NVIDIA undervolt, Linux only | 0 to 150 MHz, 0 by default |
 
 Change `slow` and `stapm` together: the lower one decides.
 
 The change is saved in `/etc/omenctl/profiles.json` and applied at once if that
-profile is in use. The CPU values are read back, and omenctl tells you if one did not
-take. GPU clocks are not read back.
+profile is in use. The CPU values and `gpu_offset` are read back, and omenctl tells
+you if one did not take. GPU clocks are not read back.
+
+`gpu_offset` makes the GPU run the same clocks at a lower voltage. It only saves
+heat together with a lower `gpu` range; alone, the card uses the margin to run
+faster ([numbers](research/dgpu.md#undervolt-an-nvml-offset-under-a-clock-cap)):
+
+```sh
+sudo omenctl tune ac gpu=500-1200 gpu_offset=50
+```
+
+Every chip is different. Go up in small steps and run a heavy game or GPU job each
+time: too much offset crashes the driver or corrupts results. The offset comes back
+at every boot, until `sudo omenctl tune ac gpu_offset=0`.
 
 Nothing above the built-in `perf` values (54 W, 65 W peak, 90 °C) was tested, so
 omenctl prints a note when you go there. The upper bounds are omenctl's own, not
