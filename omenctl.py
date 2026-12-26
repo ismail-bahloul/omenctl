@@ -1369,7 +1369,7 @@ def render_power(p, bar_w, paint, width):
 
 
 def render(fans, cpu, gpu, regs, rpms, hist, width, paint, gpu_offset, ec57, power, live,
-           manual=None):
+           manual=None, fault=None):
     """One frame of `status`, as a list of lines, at most 78 columns wide."""
     width = max(40, min(width, 78)) - 2
     bar_w = max(8, min(24, width - 46))
@@ -1404,6 +1404,8 @@ def render(fans, cpu, gpu, regs, rpms, hist, width, paint, gpu_offset, ec57, pow
         peak = max(hist[label][-PEAK_SAMPLES:], default=temp)
         gauge = _temp_gauge(temp, peak, room, paint) if room >= 8 else ""
         lines.append("  " + head + fan + (("  " + gauge) if gauge else ""))
+    if fault:
+        lines.append("  " + paint(RED, "%s stopped but should be turning" % stuck_fans(rpms)))
     lines += render_power(power, bar_w, paint, width)
     foot = "ec57=%d gpu=%d (+%g)" % (ec57, gpu - gpu_offset, gpu_offset)
     lines += ["", paint("90", "  " + (foot + " · Ctrl-C to quit" if live else foot))]
@@ -1464,21 +1466,21 @@ class Monitor:
         if IS_WIN:
             rpms = winrt.rpms(rig)
         else:
-            rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
-                    for i in (1, 2)]
+            rpms = fan_rpms(rig)
         # 7 of the 13 EC bytes a sample would read, for values that barely ever change
         if self.battery_at is None or time.monotonic() - self.battery_at >= BATTERY_EVERY:
             self.extender = battery_extender(rig)
             self.battery_at = time.monotonic()
         return {"cpu": cpu, "gpu": gpu, "regs": regs, "rpms": rpms,
-                "manual": overrides_read(),
+                "manual": overrides_read(), "fan_fault": fan_fault(rig),
                 "ec57": rig.ec_read(CPU_TEMP)[0],
                 "power": power_state(pm_limit_values(), rig, self.pkg.watts(settle=pkg_settle),
                                      self.extender)}
 
     def lines(self, d, width, paint, live):
         return render(FANS, d["cpu"], d["gpu"], d["regs"], d["rpms"], self.hist, width,
-                      paint, self.gpu_offset, d["ec57"], d["power"], live, d["manual"])
+                      paint, self.gpu_offset, d["ec57"], d["power"], live, d["manual"],
+                      d["fan_fault"])
 
 
 def _power_json(p):
@@ -1508,7 +1510,7 @@ def state_json(d):
                       "manual": d["manual"].get(SET_CPU if i == 0 else SET_GPU)}
     return {
         "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
-        "fans": fans,
+        "fans": fans, "fan_fault": d.get("fan_fault"),
         "power": _power_json(p),
         "battery": _battery_json(p)}
 
@@ -1626,6 +1628,8 @@ def log_line(d, paint, clock):
     parts.append("%s %s" % (p["mode"], "ac" if p["ac"] else paint(YELLOW, "bat")))
     if p["bat_pct"] is not None:
         parts.append("bat %d%%" % p["bat_pct"])
+    if d.get("fan_fault"):
+        parts.append(paint(RED, "FAN STOPPED"))
     return "  ".join(parts)
 
 
@@ -2182,7 +2186,8 @@ def tui_main(stdscr, args):
     def fans_card(y, width):
         owned = fans_owned(d["regs"])
         card(y, 0, 4, width, "Fans", None,
-             None if owned else ("· EC auto, not owned by omenctl (f to take over)", ORANGE))
+             ("· %s stopped but should be turning" % stuck_fans(d["rpms"]), RED)
+             if d.get("fan_fault") else None if owned else ("· EC auto, not owned by omenctl (f to take over)", ORANGE))
         for i, (_key, label, reg, ri) in enumerate(FAN_ROWS):
             yy = y + 1 + i
             manual_v = d["manual"].get(reg)
@@ -4008,6 +4013,98 @@ def cmd_charge(args):
     return 0
 
 
+# -------------------------------------------------------------- fan alarm --
+# On the 88D2 the EC compares the speed it asks for with the one it measures. A fan
+# that should turn and reads 0 rpm is stopped and started again every 3 s; after 16 s
+# the EC raises a flag, and drops it when the fan turns. It does so for omenctl's
+# setpoints and for HP's own curve, and never for a fan set to 0 %. Read from the
+# firmware and replayed offline, never provoked (docs/research/safety.md).
+
+FAN_FAULT, FAN_STUCK = 0x9F, 0x80
+FAN_ALARM_EVERY = 5.0       # s -- how often the watcher looks at the flag
+FAN_ALARM_QUIET = 600.0     # s -- a fan that comes and goes must not spam the desktop
+
+
+def fan_fault(rig):
+    """True when the EC reports a stuck fan, None where that flag is not known."""
+    if IS_WIN or not model_verified():
+        return None
+    try:
+        return bool(rig.ec_read(FAN_FAULT)[0] & FAN_STUCK)
+    except (OSError, IndexError):
+        return None
+
+
+def fan_rpms(rig):
+    return [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None for i in (1, 2)]
+
+
+def stuck_fans(rpms):
+    """The flag does not say which fan: the one that reads 0 rpm is."""
+    names = [name for name, rpm in zip(("CPU", "GPU"), rpms) if rpm == 0]
+    return "%s fan%s" % (" and ".join(names), "s" * (len(names) > 1)) if names else "a fan"
+
+
+def desktop_notify(title, body, urgency="normal"):
+    """Show a notification in every open desktop session, from a system service.
+    A session bus only accepts its own user, so notify-send runs as that user.
+    -> False when nobody could be told."""
+    import pwd
+    told = False
+    for bus in glob.glob("/run/user/[0-9]*/bus"):
+        uid = int(bus.split("/")[3])
+        if uid < 1000:              # the login screen
+            continue
+        try:
+            done = subprocess.run(
+                ["notify-send", "-a", "omenctl", "-i", "omenctl", "-u", urgency, title, body],
+                user=uid, group=pwd.getpwuid(uid).pw_gid, extra_groups=[], timeout=5,
+                env={"PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + bus},
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, KeyError, subprocess.SubprocessError):
+            continue
+        told = told or done.returncode == 0
+    return told
+
+
+class FanAlarm:
+    """The watcher's side: reads the flag, writes nothing. Until a session is open to
+    show the notification, it is kept and tried again."""
+
+    def __init__(self):
+        self.fault = self.told = False
+        self.next = self.quiet = 0.0
+
+    def tick(self):
+        now = time.monotonic()
+        if now < self.next:
+            return
+        self.next = now + FAN_ALARM_EVERY
+        try:
+            rig = open_rig(0)
+        except OSError:
+            return
+        try:
+            fault, who = fan_fault(rig), stuck_fans(fan_rpms(rig))
+        finally:
+            rig.close()
+        if fault is None:
+            return
+        if fault != self.fault:
+            print("fan alarm: %s" % ("%s stopped but should be turning" % who if fault
+                                     else "over, the fans turn as asked"), flush=True)
+            self.fault = fault
+        if fault and not self.told and now >= self.quiet:
+            self.told = desktop_notify(
+                "Fan stopped: %s" % who,
+                "It should be turning, but it reads 0 rpm. The laptop keeps trying to start it. "
+                "If it stays stopped, save your work, shut down and have the fan checked.",
+                "critical")
+        elif not fault and self.told:
+            desktop_notify("Fan turning again", "The laptop no longer reports a stopped fan.")
+            self.told, self.quiet = False, now + FAN_ALARM_QUIET
+
+
 # ------------------------------------------------------------------ watch --
 # Re-applies the stored mode the instant the firmware clobbers the limits.
 # Ported from power-profile-watch; two independent ways the limits leave the
@@ -4157,7 +4254,7 @@ def cmd_watch(_args):
     # Known-good state first: a watcher started while the limits are already off
     # target would otherwise adopt the wrong values and never correct them.
     watcher = Watcher()
-    charge = ChargeKeeper()
+    charge, alarm = ChargeKeeper(), FanAlarm()
     watcher.reapply("startup")
     print("baseline after startup apply: %s" % describe(pm_limits()), flush=True)
     while not stop:
@@ -4169,6 +4266,7 @@ def cmd_watch(_args):
             event = "platform_profile -> %r" % sysfs(PLATFORM_PROFILE, "?")
         watcher.tick(event)
         charge.tick()
+        alarm.tick()
     return 0
 
 
@@ -4796,8 +4894,7 @@ def cmd_doctor(_args):
             rig = open_rig(0)
             try:
                 cpu, gpu, regs = rig.temps()
-                rpms = [read_int(rig.hp + "/fan%d_input" % i) if rig.hp else None
-                        for i in (1, 2)]
+                rpms = fan_rpms(rig)
                 cduty = "EC" if regs[0] == RESET_VALUE else "%d%%" % regs[0]
                 gduty = "EC" if regs[1] == RESET_VALUE else "%d%%" % regs[1]
                 line("OK", "fans", "CPU %.0fC %s %s rpm | GPU %.0fC %s %s rpm" % (
@@ -4808,6 +4905,11 @@ def cmd_doctor(_args):
                     if setp != RESET_VALUE and setp >= 30 and not rpm:
                         line("WARN", "fan %s" % name,
                              "setpoint %d%% but rpm=%s (stall?)" % (setp, rpm))
+                fault = fan_fault(rig)
+                if fault is not None:
+                    line("FAIL" if fault else "OK", "fan alarm",
+                         "%s stopped but should be turning" % stuck_fans(rpms) if fault
+                         else "the EC reports no stuck fan")
                 abe = battery_extender(rig)
                 line("OK" if abe is not None else "WARN", "battery extender",
                      "on" if abe else "off" if abe is not None else "unreadable")

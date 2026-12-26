@@ -742,6 +742,93 @@ def charge_test():
     print("PASS  charge limit: levels, unplug, shutdown, refusals, other modes and boards")
 
 
+def fan_alarm_test():
+    """The stuck fan alarm on a fake EC: it reads one byte, writes nothing, tells once."""
+    from types import SimpleNamespace
+    names = ("open_rig", "model_verified", "desktop_notify", "read_int", "time", "glob", "subprocess")
+    old = {n: getattr(oc, n) for n in names}
+
+    class World:
+        hp, now, reg, rpms, open, sent, reachable = "/hp", 100.0, 0x00, [0, 1500], 0, [], True
+
+        def ec_read(self, off, n=1):
+            assert off == 0x9F, hex(off)
+            return bytes([self.reg])
+
+        def ec_write(self, off, value):
+            raise AssertionError("the alarm never writes the EC")
+
+        def close(self):
+            self.open -= 1
+
+    w = World()
+
+    def open_rig(_offset, writable=False):
+        assert not writable
+        w.open += 1
+        return w
+
+    def notify(title, body, urgency="normal"):
+        w.sent = w.sent + [(title, urgency)]
+        return w.reachable
+
+    def ticks(n):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for _ in range(n):
+                w.now += 1
+                alarm.tick()
+        assert w.open == 0, "the EC is closed after each look"
+        return out.getvalue()
+    try:
+        oc.open_rig, oc.desktop_notify, oc.model_verified = open_rig, notify, lambda: True
+        oc.read_int = lambda path: w.rpms[int(path[-7]) - 1]
+        oc.time = SimpleNamespace(monotonic=lambda: w.now)
+        alarm = oc.FanAlarm()
+        w.reg = 0x7F                                    # every bit but the right one
+        assert ticks(30) == "" and w.sent == [], "a fan at 0 rpm alone is no alarm"
+        w.reg, w.reachable = 0x80, False                # nobody is logged in yet
+        assert "CPU fan stopped" in ticks(6)
+        first = len(w.sent)
+        assert ticks(10) == "" and len(w.sent) == first + 2, "logged once, but told again and again"
+        w.reachable = True
+        ticks(60)
+        count = len(w.sent)
+        assert count == first + 3 and w.sent[-1] == ("Fan stopped: CPU fan", "critical"), w.sent
+        w.reg = 0x00
+        assert "over" in ticks(6) and w.sent[-1] == ("Fan turning again", "normal")
+        w.reg = 0x80
+        assert "stopped" in ticks(300) and len(w.sent) == count + 1, "quiet after a fan that comes and goes"
+        ticks(400)
+        assert len(w.sent) == count + 2
+
+        oc.model_verified = lambda: False               # 0x9F means nothing known elsewhere
+        alarm = oc.FanAlarm()
+        assert ticks(30) == "" and len(w.sent) == count + 2 and oc.fan_fault(w) is None
+        assert [oc.stuck_fans(r) for r in ([0, 1], [1, 0], [0, 0], [1, 1], [None, None])] == [
+            "CPU fan", "GPU fan", "CPU and GPU fans", "a fan", "a fan"]
+
+        # the notification runs as the user of each session, never as root
+        oc.desktop_notify, calls = old["desktop_notify"], []
+        uid = os.getuid() or 1000
+        oc.glob = SimpleNamespace(glob=lambda pat: ["/run/user/120/bus", "/run/user/%d/bus" % uid])
+
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            return SimpleNamespace(returncode=0)
+        oc.subprocess = SimpleNamespace(run=run, DEVNULL=None, SubprocessError=OSError)
+        import pwd
+        known = uid >= 1000 and any(p.pw_uid == uid for p in pwd.getpwall())
+        assert oc.desktop_notify("t", "b") == known and len(calls) == known
+        if known:
+            argv, kw = calls[0]
+            assert argv[0] == "notify-send" and kw["user"] == uid and kw["extra_groups"] == []
+            assert kw["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/%d/bus" % uid
+    finally:
+        for name, value in old.items():
+            setattr(oc, name, value)
+    print("PASS  fan alarm: told once, kept until a session is open, no writes, other boards")
+
+
 def main():
     expected_test()
     verify_test()
@@ -756,6 +843,7 @@ def main():
     probe_test()
     dgpu_state_test()
     charge_test()
+    fan_alarm_test()
     return 0
 
 

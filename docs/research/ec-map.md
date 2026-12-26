@@ -50,6 +50,7 @@ printf '\050' | sudo dd of=/sys/kernel/debug/ec/ec0/io bs=1 seek=44 conv=notrunc
 | `0xB7` | u8 | GPU temperature (`GPTM`) | 55 °C vs 56.9 °C; 56 → 61 under a load at 84 °C |
 | `0xB0:0xB1` | u16 LE | CPU fan **tachometer**, rpm | equals `hwmon/fan1_input` byte for byte, 10/10 |
 | `0xB2:0xB3` | u16 LE | GPU fan **tachometer**, rpm | equals `hwmon/fan2_input`, 10/10 |
+| `0x9F` | bit 7 | a fan was asked to turn and did not for 16 s | firmware code, replayed offline; `0` with both fans turning |
 | `0x95` | u8 | performance mode (`HPCM`): `0x30` Default, `0x31` Performance, `0x50` Cool | `0x30` while `platform_profile` was `balanced` |
 | `0x96` | u8 | battery charge level, % (`XBCH`) | `100` = `capacity` |
 | `0x70:0x71` | u16 LE | battery design capacity, mAh (`BADC`) | `6140` = 70.9 Wh at 11.55 V |

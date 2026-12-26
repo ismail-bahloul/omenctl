@@ -120,6 +120,26 @@ remain available.
 `sudo omenctl calibrate` is the report to attach for a new board. Without `--run` it
 is read-only.
 
+## A fan that stops
+
+The EC of the `88D2` compares the speed it asks for with the one it measures, once a
+second. When a fan should turn and reads 0 rpm, it stops the drive for a moment and
+starts it again, every 3 s. After 16 s it raises bit 7 of `0x9F`, and clears it as soon
+as the fan turns.
+
+| Fans driven by | Checked |
+|---|---|
+| omenctl's setpoints, `0x2C` / `0x2D` | Yes |
+| HP's own curve | Yes |
+| a setpoint of 0 % | No, so no false alarm |
+
+`omenctl-watch` reads that bit every 5 s and never writes it. It is separate from the
+fan service on purpose: a slow notification must not delay the fans.
+
+This comes from the firmware code (`3:990D`, BIOS F.30), run in a simulator with a
+stopped tachometer. No fan was blocked for real. The bit read `0` on the laptop with
+both fans turning.
+
 ## Porting omenctl to another board
 
 `omenctl calibrate --run` automates steps 1 to 3 and refuses to save anything if one

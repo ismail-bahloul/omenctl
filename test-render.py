@@ -568,6 +568,13 @@ def log_test():
     assert "pkg 18.0/28 W" in cool and "quiet ac" in cool and "bat 100%" in cool, cool
     assert "CPU  91°C! auto 5200 rpm  GPU 100°C! auto    - rpm" in hot, hot
     assert "pkg    -/28 W" in hot and "quiet bat" in hot and "bat " not in hot.split("quiet bat")[1], hot
+    stuck = dict(sample(60.0, 38.0, rpms=[0, 1553]), fan_fault=True)
+    assert oc.log_line(stuck, oc._color(False), "09:00:01").endswith("FAN STOPPED")
+    assert "FAN" not in cool
+    shown = "\n".join(oc.render(oc.FANS, 60.0, 38.0, REGS, [0, 1553], HIST, 78, oc._color(False), 3.0,
+                                60, POWER, False, fault=True))
+    assert "CPU fan stopped but should be turning" in shown and max(map(len, shown.splitlines())) <= 78
+    assert "stopped" not in "\n".join(render(78, True))
     # the columns hold still, so a run lines up when read back
     assert cool.index("GPU") == hot.index("GPU") and cool.index("pkg") == hot.index("pkg")
     painted = oc.log_line(sample(91.0, 38.0), oc._color(True), "09:00:02")

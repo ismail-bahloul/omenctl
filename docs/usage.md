@@ -114,6 +114,17 @@ by default. Linux and board `88D2` only.
 
 How it works: [battery notes](research/battery.md#mode-3-a-real-hold).
 
+## Stopped fan alarm
+
+If a fan should be turning but does not, you get a desktop notification. `status`,
+`doctor` and the TUI show it too, and `omenctl-watch` writes it to the journal. There is
+nothing to turn on: it needs `omenctl-watch` and `notify-send` (libnotify). Linux and
+board `88D2` only.
+
+HP's firmware does the check, and it takes about 16 seconds. omenctl only reads the
+result. A fan set to 0 % is not an alarm. How it works:
+[safety notes](research/safety.md#a-fan-that-stops).
+
 ## Is the NVIDIA GPU asleep?
 
 The TUI, `status`, `doctor` and `probe` show `awake` or `asleep`, as the kernel
