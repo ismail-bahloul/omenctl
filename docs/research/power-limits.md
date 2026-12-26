@@ -82,11 +82,13 @@ The second case is the HP firmware selecting its own power level. Traced on an
 |---|---|---|
 | 125-130 s after boot | `_Q8E`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
 | S3 resume | `PWLD`, then `_Q8E`, three `DPTC` calls each | 54/65/54 then 50/65/54 W, 54 W, 100 C |
-| GPU near 70 C for about 12 min | `_Q8E`, then three `DPTC` calls | 45/45/45 W, APU and Tctl unchanged |
-| GPU cool again for about 10 min | `_Q8F`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
+| Hot for 600 EC ticks (GPU held near 70 C) | `_Q8E`, then three `DPTC` calls | 45/45/45 W, APU and Tctl unchanged |
+| Cool again for 600 ticks | `_Q8F`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
 
-The last two rows come from one trial. Older journals show the same pattern, down to
-35/35/35 W. Which sensor the firmware uses, and its threshold, are not known.
+A tick is about 1.03 s. Hot means EC byte `0x59` at 59 C, `0xB7` (GPU) at 73 C or `0x58`
+(CPU) at 93 C, any one of them. Cool means at most 85 C on `0x58`, 68 C on `0xB7` and
+under 59 C on `0x59`. The level moves one step at a time, down to 35/35/35 W. This rule
+was read from the EC code in the BIOS image, and it predicts both changes of the trial.
 
 Watcher details:
 
