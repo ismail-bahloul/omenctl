@@ -17,7 +17,7 @@ Yes: works. Partial: limited or read-only. No: refused.
 | Undervolt the dGPU | `omenctl tune ac gpu=500-1200 gpu_offset=50` | Yes (Linux; test your own value) |
 | Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | Yes |
 | Change keyboard RGB | none | No |
-| Cap battery charging | BIOS: *Adaptive Battery Extender* (read-only from the OS) | Partial / no |
+| Cap battery charging | `omenctl charge 80`, on top of EC mode 3. HP's *Adaptive Battery Extender* stays BIOS-only | Yes |
 | Modify or flash the BIOS | none | No |
 
 ## CPU and SMU
@@ -59,7 +59,7 @@ See [`ec-map.md`](ec-map.md).
 | Read the real capacity | Yes | EC `BADC` 70.9 Wh vs `BFCC` ≈ 58-63 Wh; the OS only sees `BFCC` |
 | Read the BIOS charge option | Yes | *Adaptive Battery Extender* = `SHEN` (`0xC5` bit 7) |
 | Change that option | No | EC-owned, re-asserted in under a second |
-| Stop charging (`MBDC`) | Partial | reversible, but **not a held cap** (no plateau) |
+| Stop charging (`MBDC`) | Yes | mode 3 holds the battery at 0 mA; the level comes from `omenctl charge` |
 | `charge_control_*` API | No | absent on this model |
 
 See [`battery.md`](battery.md).

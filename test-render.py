@@ -394,6 +394,10 @@ def tui_test():
     assert none[2][0][1] == "none", none
     assert [r[0] for r in oc._tui_battery_rows(POWER)] == ["charge", "limit"]
     assert "limit" not in [r[0] for r in oc._tui_battery_rows(dict(POWER, bat_extender=False))]
+    capped = dict(POWER, bat_limit=80)
+    assert [r[0] for r in oc._tui_battery_rows(capped)] == ["charge", "stop at", "limit"]
+    assert "stop at 80% (omenctl charge)" in "\n".join(oc.render_power(capped, 8, lambda c, s: s, 58))
+    assert oc._battery_json(capped)["charge_limit"] == 80
     # no health figure anywhere: the BIOS charge cap would read as wear
     assert not any("health" in k or k.endswith("_wh") for k in oc._battery_json(POWER))
     assert "health" not in "\n".join(oc.render_power(POWER, 8, lambda c, s: s, 58))

@@ -8,6 +8,7 @@ sudo omenctl status --json                   # the same, for scripts
 sudo omenctl profile auto|quiet|eco|perf     # power mode
 sudo omenctl tune perf stapm=45 slow=45      # change a profile's limits
 sudo omenctl fan cpu|gpu|all 40|auto         # manual fan speed, in %
+sudo omenctl charge 80|off                   # stop charging at a level
 sudo omenctl curve cpu|gpu                   # edit a fan curve
 sudo omenctl start|stop|restart              # the fan daemon
 sudo omenctl doctor                          # read-only health check
@@ -89,6 +90,29 @@ ignored as a whole:
 ```
 
 Run `sudo omenctl profile perf` (or your mode) to apply it.
+
+## Charge limit
+
+```sh
+sudo omenctl charge 80      # stop at 80 %, charge again at 75 %
+sudo omenctl charge         # show the limit and the battery level
+sudo omenctl charge off     # charge to 100 % again
+```
+
+For a laptop that stays plugged in. The adapter runs it while the battery rests, and
+the system shows "Not charging". The limit is saved, accepts 50 to 95 %, and is off
+by default. Linux and board `88D2` only.
+
+- **It does not discharge.** Above the limit, the battery stays where it is until you
+  unplug.
+- **`omenctl-watch` holds it.** If that service stops, charging starts again.
+- **Nothing watches while the laptop sleeps or is off.** If you leave it plugged in
+  below the limit, it charges to 100 %. Already at the limit, the hold should stay, but
+  that was read from the firmware and not tested.
+- **Keep it at 65 % or more for heavy games.** From 50 % down, HP's firmware stops using
+  the battery to help the adapter during peaks.
+
+How it works: [battery notes](research/battery.md#mode-3-a-real-hold).
 
 ## Is the NVIDIA GPU asleep?
 

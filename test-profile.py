@@ -475,7 +475,7 @@ def capability_gate_test():
                 "restart", "enable", "disable", "reset"):
         assert oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
     assert not oc.command_needs_fan_board(SimpleNamespace(cmd="reset", raw=True))
-    for cmd in ("status", "doctor", "probe", "profile", "boost", "watch"):
+    for cmd in ("status", "doctor", "probe", "profile", "boost", "watch", "charge"):
         assert not oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
     print("PASS  capability gate: fan commands gated; status degraded, power/probe not")
 
@@ -611,6 +611,137 @@ def dgpu_state_test():
     print("PASS  dGPU state: runtime PM, not the driver; a sleeping card is left alone")
 
 
+def charge_test():
+    """The charge limit on a fake EC: levels, refusals, and who may release the hold."""
+    from types import SimpleNamespace
+    names = ("source_profile", "power_supply", "read_int", "sysfs", "time", "open_rig",
+             "model_verified", "CHARGE_FILE", "CHARGE_LOCK", "subprocess")
+    old = {n: getattr(oc, n) for n in names}
+
+    class World:
+        now, source, pct, reg, answers, writes = 100.0, "ac", 70, 0x00, True, []
+        system = "running"
+
+        def ec_read(self, off, n=1):
+            assert off == 0xA6, hex(off)
+            return bytes([self.reg])
+
+        def ec_write(self, off, value):
+            assert off == 0xA6, "only the charge register"
+            self.writes = self.writes + [value]
+            # like the EC: it confirms a mode, or drops the request bits
+            ok = value & 0x08 and self.answers
+            self.reg = value | 0x10 if ok else value & 0xE5
+
+        def close(self):
+            pass
+
+        def run(self, argv, **_kw):
+            out = {"is-system-running": self.system, "is-active": "active"}.get(argv[1], "")
+            return SimpleNamespace(stdout=out + "\n", returncode=0)
+
+    w = World()
+    tmp = tempfile.mkdtemp()
+    oc.CHARGE_FILE, oc.CHARGE_LOCK = os.path.join(tmp, "limit"), os.path.join(tmp, "lock")
+    real_int = oc.read_int
+    oc.source_profile = lambda: w.source
+    oc.power_supply = lambda kind: "/bat"
+    oc.sysfs = lambda path, default=None: "Charging"
+    oc.read_int = lambda path: w.pct if path == "/bat/capacity" else real_int(path)
+    oc.open_rig = lambda *a, **k: w
+    oc.model_verified = lambda: True
+    oc.subprocess = SimpleNamespace(run=w.run, DEVNULL=None, SubprocessError=OSError)
+    oc.time = SimpleNamespace(sleep=lambda s: None, monotonic=lambda: w.now)
+
+    def charge(level):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert oc.cmd_charge(SimpleNamespace(level=level)) == 0
+        return out.getvalue()
+
+    def ticks(n=1):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            for _ in range(n):
+                w.now += 1
+                keeper.tick()
+        return out.getvalue()
+    try:
+        keeper = oc.ChargeKeeper()
+        w.pct = 100
+        ticks(100)
+        assert w.writes == [], "no limit set: the EC is left alone"
+
+        w.pct = 70
+        assert "80%" in charge(80) and oc.charge_limit() == 80 and w.writes == []
+        w.pct, w.reg = 79, 0xE0                       # bits that are not ours stay
+        ticks(20)
+        assert w.writes == []
+        w.pct = 80
+        assert "charge held (limit 80%)" in ticks(12)
+        assert w.writes == [0xEC] and w.reg == 0xFC
+        w.pct = 76
+        ticks(30)
+        assert w.writes == [0xEC], "held between the two levels"
+        w.pct = 75
+        assert "charge released" in ticks(12) and w.reg == 0xE0
+        w.pct = 78
+        ticks(30)
+        assert w.reg == 0xE0, "and charging in between on the way up"
+
+        w.pct = 90
+        ticks(12)
+        w.source, w.reg, w.writes = "battery", 0x10, []     # the EC cleared it by itself
+        ticks(30)
+        assert w.writes == []
+        w.source = "ac"
+        ticks(12)
+        assert w.reg == 0x1C, "back after the adapter returned"
+
+        w.system = "stopping"
+        charge("release")
+        assert w.reg == 0x1C, "kept at shutdown"
+        w.system = "running"
+        charge("release")
+        assert w.reg == 0x00 and oc.charge_limit() == 80, "released, limit kept"
+        ticks(12)
+        assert w.reg == 0x1C
+        assert "off" in charge("off") and w.reg == 0x00 and oc.charge_limit() is None
+        ticks(30)
+        assert w.reg == 0x00
+
+        w.reg, w.writes = 0x1A, []                    # HP's forced discharge
+        charge(80)
+        assert w.writes == [], "another mode is not ours to change"
+
+        w.reg, w.answers = 0x00, False                # an EC that refuses
+        keeper = oc.ChargeKeeper()
+        w.writes = []
+        assert "did not accept" in ticks(1) and w.reg & 0x1F == 0, hex(w.reg)
+        count = len(w.writes)
+        assert ticks(200) == "" and len(w.writes) == count, "no retry loop"
+        assert "did not accept" in ticks(120)
+
+        for text in ("49", "96", "abc", "-5"):
+            try:
+                oc.charge_percent(text)
+                raise SystemExit("accepted " + text)
+            except oc.argparse.ArgumentTypeError:
+                pass
+        assert oc.charge_percent("80%") == 80 and oc.charge_percent("off") == "off"
+        with open(oc.CHARGE_FILE, "w") as f:
+            f.write("3")
+        assert oc.charge_limit() is None, "a value out of range is no limit"
+        oc.model_verified = lambda: False
+        w.writes = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert oc.cmd_charge(SimpleNamespace(level=80)) == 1
+        assert w.writes == [] and oc.charge_limit() is None, "another board: refused"
+    finally:
+        for name, value in old.items():
+            setattr(oc, name, value)
+        shutil.rmtree(tmp)
+    print("PASS  charge limit: levels, unplug, shutdown, refusals, other modes and boards")
+
+
 def main():
     expected_test()
     verify_test()
@@ -624,6 +755,7 @@ def main():
     degraded_status_test()
     probe_test()
     dgpu_state_test()
+    charge_test()
     return 0
 
 

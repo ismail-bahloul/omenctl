@@ -6,9 +6,9 @@ Three different things hide behind "charge control" on this machine:
 2. **`MBDC`**, a register that stops charging;
 3. **`SHEN`**, the bit behind the BIOS *Adaptive Battery Extender* option.
 
-They are not the same lever. The third is the only one that holds a cap; the
-second stops charging but does not maintain it; the first explains why the OS
-cannot see the cap.
+They are not the same lever. The third is HP's own cap. The second only turns charging
+off, but with a program that watches the level it makes a real limit: that is
+`omenctl charge`. The first explains why the OS cannot see HP's cap.
 
 ## Capacities
 
@@ -78,7 +78,7 @@ option off   write 0xC5=0x80  ->  t=0.00 s 0x80    t<=0.7 s 0x00 (SHEN=0)
 A write that reads back is not a write that took. Changing the option requires
 the BIOS setup (offset 318) or HP's WMI BIOS-write path, which goes through SMM.
 
-## `MBDC`: stop charging, not hold a level
+## `MBDC`: turn charging off
 
 HP exposes two WMI methods in the DSDT:
 
@@ -133,30 +133,51 @@ But left in place on AC, the pack **discharges**:
 12:26  55 %  Discharging 0x1a   (test stopped here)
 ```
 
-It does not plateau, and charging does not resume. So mode 2, as tested, is
-**"stop charging"**, not "hold at 60 %". A cap at 50 % or below cannot be
-excluded by this run, but nothing showed one.
+It does not plateau, and charging does not resume. The EC code explains it: mode 2 sets
+the charger's LEARN bit, which runs the laptop from the battery. It is a **forced
+discharge**.
 
-Mode 3 (`0x0C`) is **inert at 100 %**: nine minutes with `status=Full` and
-`energy-rate` at 0 W. It does not stop charging from a full pack. Whether it
-caps a charge *started from below* remains open.
+### Mode 3: a real hold
+
+Mode 3 (`0x0C`) turns charging off and leaves the adapter running the laptop. Measured
+on 2026-12-26, plugged in all along:
+
+| | Battery current | Level |
+|---|---|---|
+| normal, 3 min | 2.7 to 1.7 A in | 89 to 91 % |
+| mode 3, 10 min | **0 mA**, within 5 s | 91 %, constant |
+| cleared | about 2 A after 10 s | charging again |
+
+On a full pack it changes nothing visible, which is why an earlier test called it inert.
+
+The mode has no level of its own. `omenctl charge` adds it: `omenctl-watch` reads the
+level every 10 s, sets mode 3 at the limit, and clears it 5 points below. It checks bit
+`0x10` after each write, and clears the mode if the EC did not confirm.
+
+| Case | What happens |
+|---|---|
+| `omenctl-watch` stopped, or killed with `kill -9` | `ExecStopPost` clears the mode (tested) |
+| Adapter unplugged or plugged in | the EC clears it; the watcher sets it again within 10 s |
+| Shutdown | the mode is left on purpose. The EC code has no reset tied to sleep or power-off, but neither was tested |
+| CPU and GPU load, 28 W + 76 W | same power and clocks with and without the hold, on a full pack |
+| Peaks above the adapter's limit | the battery-assist rule in the EC code does not look at the mode. Simulated only |
+| Mode 2 set by another tool | left alone |
 
 ### What is reversible, and what does not persist
 
 - `MBDC` lives in EC RAM. It is cleared on a cold boot.
 - The EC also clears it on an AC transition: observed at `0x1a` on battery, then
   `0x00` once the charger was plugged back in.
-- For that reason, nothing is automated at boot. Re-applying "stop charging" on
-  every start would give a laptop that never charges.
+- For that reason, a mode alone must not be set at every boot: the laptop would never
+  charge. A limit has to follow the level, as `omenctl charge` does.
 - Clearing it (`MBDC = 0x00`, or `MBDC &= 0xE0`) restores charging immediately.
-
-It is a manual tool, not a daemon.
 
 ## The difference from the BIOS
 
 The BIOS cap (*Adaptive Battery Extender*) does not discharge anything: it
 lowers `BFCC`, the reported full capacity. `MBDC` stops charging. They are two
-different mechanisms, and they should not be confused.
+different mechanisms, and they can be used together: 80 % is then 80 % of the
+lowered capacity.
 
 ## Reproduce the read-only part
 

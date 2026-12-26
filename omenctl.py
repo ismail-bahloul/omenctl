@@ -23,6 +23,7 @@ Subcommands:
              The result is read back; a mismatch is retried once and exit 1.
     tune     set the watts, Tctl and clocks of a profile (profiles.json).
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
+    charge   stop charging at a level you choose (held by omenctl-watch).
 
 Safety contract, from the measurements in docs/research/safety.md:
 
@@ -1297,7 +1298,7 @@ def power_state(ra, rig, pkg_w, extender=None):
             "bat_status": sysfs(bat + "status"),
             "bat_w": power_now / 1e6 if power_now else None,
             "bat_wh": (read_int(bat + "energy_now") or 0) / 1e6,
-            "bat_extender": extender,
+            "bat_extender": extender, "bat_limit": charge_limit(),
             "bat_cycles": read_int(bat + "cycle_count"),
             "profile": sysfs("/sys/firmware/acpi/platform_profile")}
 
@@ -1357,6 +1358,9 @@ def render_power(p, bar_w, paint, width):
                           paint))
         if p["bat_cycles"]:
             lines.append(_row("cycles", "%d" % p["bat_cycles"], paint))
+        if p.get("bat_limit"):
+            lines.append(_row("stop at", paint("1", "%d%%" % p["bat_limit"])
+                              + paint("90", " (omenctl charge)"), paint))
         if p["bat_extender"] is not None:
             lines.append(_row("limit", paint(YELLOW, "adaptive extender on (BIOS caps the charge)")
                               if p["bat_extender"] else paint("90", "adaptive extender off"),
@@ -1489,7 +1493,7 @@ def _power_json(p):
 def _battery_json(p):
     return {"percent": p["bat_pct"], "status": p["bat_status"],
             "power_w": p["bat_w"], "cycles": p["bat_cycles"],
-            "adaptive_extender": p["bat_extender"]}
+            "adaptive_extender": p["bat_extender"], "charge_limit": p.get("bat_limit")}
 
 
 def state_json(d):
@@ -2016,6 +2020,8 @@ def _tui_battery_rows(p):
     into = (" · %.1f W in" % p["bat_w"] if p["bat_status"] == "Charging" and p["bat_w"] else "")
     rows = [("charge", ("battery", pct / 100.0, code),
              [("1", "%3d%%" % pct), ("90", " %s%s" % (p["bat_status"] or "?", into))])]
+    if p.get("bat_limit"):
+        rows.append(("stop at", None, [("", "%d%%" % p["bat_limit"])]))
     if p["bat_extender"]:
         rows.append(("limit", None, [(YELLOW, "adaptive extender on")]))
     return rows
@@ -3851,6 +3857,157 @@ def cmd_tune(args):
     return 0
 
 
+# ----------------------------------------------------------------- charge --
+# A charge limit out of HP's "charge inhibit" mode (docs/research/battery.md). The EC
+# has no usable level of its own, so omenctl watches the level and turns that mode on
+# and off. A mode left behind is harmless: the adapter still runs the laptop, and the
+# EC drops the mode as soon as the adapter is unplugged.
+
+MBDC = 0xA6                 # low five bits: the charge mode; bit 4 is set by the EC
+CHARGE_HOLD = 0x0C          # mode 3: do not charge
+MBDC_INHIBIT, MBDC_DISCHARGE, MBDC_ACK = 0x04, 0x02, 0x10
+CHARGE_RANGE = (50, 95)     # % -- limits accepted
+CHARGE_GAP = 5              # % -- charging starts again this far below the limit
+CHARGE_EVERY = 10.0         # s -- how often the watcher looks at the level
+CHARGE_RETRY = 300.0        # s -- after the EC refused
+CHARGE_FILE = "/var/lib/omenctl/charge-limit"
+CHARGE_LOCK = "/run/omenctl-charge.lock"
+
+
+def charge_limit():
+    """The stored limit in %, or None when there is none (or on Windows)."""
+    value = None if IS_WIN else read_int(CHARGE_FILE)
+    return value if value and CHARGE_RANGE[0] <= value <= CHARGE_RANGE[1] else None
+
+
+def charge_wanted(limit, pct, held):
+    """Whether charging should be off now. Between the two levels nothing changes,
+    so the battery is not topped up again and again."""
+    if limit is None or pct is None:
+        return False
+    if pct >= limit:
+        return True
+    return held and pct > limit - CHARGE_GAP
+
+
+def charge_step(rig, limit):
+    """Turn the hold on or off if needed. -> 'held', 'released', or None when nothing
+    changed. Raises OSError when the EC does not confirm, with the mode cleared."""
+    if source_profile() != "ac":
+        return None                 # nothing charges, and the EC clears the mode itself
+    reg = rig.ec_read(MBDC)[0]
+    if reg & MBDC_DISCHARGE:
+        return None                 # HP's forced discharge: someone else's
+    held = bool(reg & MBDC_INHIBIT)
+    bat = power_supply("Battery") or "/sys/class/power_supply/BAT0"
+    want = charge_wanted(limit, read_int(bat + "/capacity"), held)
+    if want == held:
+        return None
+    idle = reg & 0xE0               # the other bits are not ours
+    if not want:
+        rig.ec_write(MBDC, idle)
+        return "released"
+    rig.ec_write(MBDC, idle | CHARGE_HOLD)
+    for _ in range(30):             # the EC answers within ~200 ms
+        time.sleep(0.1)
+        if rig.ec_read(MBDC)[0] & 0x1F == CHARGE_HOLD | MBDC_ACK:
+            return "held"
+    rig.ec_write(MBDC, rig.ec_read(MBDC)[0] & 0xE0)
+    raise OSError("the EC did not accept the charge hold")
+
+
+def charge_sync(limit):
+    """charge_step() on the real EC, one caller at a time. `limit` is a function, read
+    under the lock: a watcher tick cannot bring back a limit that was just removed."""
+    if not os.path.isdir("/sys/module/ec_sys"):
+        subprocess.run(["modprobe", "ec_sys", "write_support=1"], stderr=subprocess.DEVNULL)
+    with open(CHARGE_LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rig = open_rig(0, writable=True)
+        try:
+            return charge_step(rig, limit())
+        finally:
+            rig.close()
+
+
+class ChargeKeeper:
+    """The watcher's side: with no limit set, it never touches the EC."""
+
+    def __init__(self):
+        self.limit, self.next = None, 0.0
+
+    def tick(self):
+        limit, now = charge_limit(), time.monotonic()
+        if limit == self.limit and (limit is None or now < self.next):
+            return
+        self.limit, self.next = limit, now + CHARGE_EVERY
+        try:
+            done = charge_sync(charge_limit)
+        except OSError as e:
+            self.next = now + CHARGE_RETRY
+            print("charge limit: %s" % e, flush=True)
+            return
+        if done:
+            print("charge %s (limit %s)" % (done, "%d%%" % limit if limit else "off"),
+                  flush=True)
+
+
+def charge_percent(value):
+    if value in ("off", "release"):     # release: internal, unlisted (see cmd_charge)
+        return value
+    try:
+        pct = int(value.rstrip("%"))
+    except ValueError:
+        pct = 0
+    if not CHARGE_RANGE[0] <= pct <= CHARGE_RANGE[1]:
+        raise argparse.ArgumentTypeError("%r: a level from %d to %d, or off"
+                                         % (value, *CHARGE_RANGE))
+    return pct
+
+
+def cmd_charge(args):
+    """Show, set or remove the charge limit. `release` is the watch unit's stop path: it
+    ends a hold but keeps the limit. At shutdown it leaves the hold in place, so that
+    a laptop switched off on its charger is not filled up."""
+    def systemctl(*argv):
+        try:
+            return subprocess.run(["systemctl", *argv], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return "?"
+
+    if args.level == "release":
+        if (charge_limit() is None or not model_verified()
+                or systemctl("is-system-running") == "stopping"):
+            return 0
+        charge_sync(lambda: None)
+        return 0
+    if IS_WIN or not model_verified():
+        print("omenctl charge: only on Linux, on the board it was measured on (%s)"
+              % "/".join(SUPPORTED_BOARDS), file=sys.stderr)
+        return 1
+    if args.level == "off":
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(CHARGE_FILE)
+        charge_sync(lambda: None)
+    elif args.level is not None:
+        os.makedirs(os.path.dirname(CHARGE_FILE), exist_ok=True)
+        with open(CHARGE_FILE, "w") as f:
+            f.write("%d\n" % args.level)
+        charge_sync(charge_limit)
+    limit = charge_limit()
+    bat = power_supply("Battery") or "/sys/class/power_supply/BAT0"
+    print("limit %s, battery at %s%% (%s)" % (
+        "off: charges to 100%" if limit is None else
+        "%d%%, charges again at %d%%" % (limit, limit - CHARGE_GAP),
+        read_int(bat + "/capacity"), sysfs(bat + "/status", "?")))
+    if limit is not None and systemctl("is-active", "omenctl-watch.service") != "active":
+        print("omenctl-watch.service is not running, and it is what holds the limit: "
+              "sudo systemctl enable --now omenctl-watch.service", file=sys.stderr)
+        return 1
+    return 0
+
+
 # ------------------------------------------------------------------ watch --
 # Re-applies the stored mode the instant the firmware clobbers the limits.
 # Ported from power-profile-watch; two independent ways the limits leave the
@@ -4000,6 +4157,7 @@ def cmd_watch(_args):
     # Known-good state first: a watcher started while the limits are already off
     # target would otherwise adopt the wrong values and never correct them.
     watcher = Watcher()
+    charge = ChargeKeeper()
     watcher.reapply("startup")
     print("baseline after startup apply: %s" % describe(pm_limits()), flush=True)
     while not stop:
@@ -4010,6 +4168,7 @@ def cmd_watch(_args):
             drain(fd)
             event = "platform_profile -> %r" % sysfs(PLATFORM_PROFILE, "?")
         watcher.tick(event)
+        charge.tick()
     return 0
 
 
@@ -4562,6 +4721,9 @@ def cmd_doctor(_args):
          "%s: %s%% %s" % (bat, read_int(bat + "/capacity"), sysfs(bat + "/status"))
          if bat else "no Battery power_supply")
 
+    limit = charge_limit()
+    line("OK", "charge limit", "%d%%" % limit if limit else "off")
+
     profile = sysfs("/sys/firmware/acpi/platform_profile")
     line("OK" if profile else "WARN", "platform_profile", profile or "not exposed")
 
@@ -5063,6 +5225,10 @@ def main():
     p = sub.add_parser("boost", help="CPU boost on|off (off = quiet mode)")
     p.add_argument("state", nargs="?", default="status", choices=["on", "off", "status"])
     p.set_defaults(func=cmd_boost)
+
+    p = sub.add_parser("charge", help="stop charging at a level: charge 80, or off")
+    p.add_argument("level", nargs="?", type=charge_percent, metavar="PERCENT|off")
+    p.set_defaults(func=cmd_charge)
 
     for name, text in (("start", "take the fans (start the daemon)"),
                        ("stop", "stop the daemon: the EC takes the fans back"),
