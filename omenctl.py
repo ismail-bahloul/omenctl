@@ -32,7 +32,7 @@ Safety contract, from the measurements in docs/research/safety.md:
       pings systemd's watchdog every tick. The fallback is the EC's own curve
       (255): steeper than ours -- ~50 % at 65 C -- so louder, never unsafe;
     * a failed EC read fails SAFE: both fans to 100 %;
-    * a failed EC write for 5 ticks exits, so the unit's stop path runs.
+    * 5 consecutive failed writes to either fan trigger the stop path.
 
 The curves live in FANS below (ported from nbfc's `my-nbfc` config). CPU
 temperature = k10temp; GPU = EC 0x49 + --gpu-offset (NVML API reads ~3 C hotter
@@ -3948,7 +3948,8 @@ def cmd_run(args):
         for i, f in enumerate(fans)}
     cur_mode = None     # mode whose curve is active; logged on every change
     notified = False
-    read_fails = write_fails = failsafe_fails = 0
+    read_fails = failsafe_fails = 0
+    write_fails = {f["write_reg"]: 0 for f in fans}
     try:
         os.unlink(FAN_OVERRIDE)               # a fresh start is always on the curve
     except OSError:
@@ -4040,15 +4041,17 @@ def cmd_run(args):
             if current != target:
                 try:
                     rig.ec_write(wr, target)
-                    write_fails = 0
+                    write_fails[wr] = 0
                     print("set 0x%02X %d -> %d" % (wr, current, target), flush=True)
                 except OSError as e:
-                    write_fails += 1
-                    print("write failed (%d): %s" % (write_fails, e), flush=True)
-                    if write_fails >= 5:
-                        print("giving up; unit stop path will reset",
-                              flush=True)
-                        return 1
+                    write_fails[wr] += 1
+                    print("write failed 0x%02X (%d): %s" % (wr, write_fails[wr], e),
+                          flush=True)
+
+        # Finish both setpoints, even if the first fan just hit its limit.
+        if any(count >= 5 for count in write_fails.values()):
+            print("giving up; unit stop path will reset", flush=True)
+            return 1
 
         sd_notify("WATCHDOG=1\nSTATUS=%s" % " ".join(status))
         if not notified:

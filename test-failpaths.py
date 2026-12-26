@@ -42,7 +42,7 @@ class FakeRig:
     insts = []
     script = None
     ticks = 0
-    fail_writes = False
+    fail_writes = None
 
     def __init__(self, *a, **k):
         self.regs = bytearray([12, 12, 12, 12])
@@ -55,7 +55,7 @@ class FakeRig:
         return bytes(self.regs[off - 0x2C:off - 0x2C + n])
 
     def ec_write(self, off, v):
-        if FakeRig.fail_writes:
+        if FakeRig.fail_writes and FakeRig.fail_writes(self.n, off):
             raise OSError("EIO")
         self.writes.append((off, v))
         self.regs[off - 0x2C] = v
@@ -81,7 +81,7 @@ class FakeRig:
 oc.Rig = FakeRig
 
 
-def run(script, ticks, fail_writes=False):
+def run(script, ticks, fail_writes=None):
     oc.stop = False
     FakeRig.script, FakeRig.ticks = script, ticks
     FakeRig.fail_writes, FakeRig.insts = fail_writes, []
@@ -129,10 +129,31 @@ def main():
     ok.append(check("CPU at 101 C: both fans 100 %", (CPU, 100) in w and (GPU, 100) in w))
     rc, w, r, out = run(lambda n: ("ok", 60, 100) if n >= 2 else ("ok", 50, 50), 4)
     ok.append(check("GPU reading 100 C: both fans 100 %", (CPU, 100) in w and (GPU, 100) in w))
-    rc, w, r, out = run(lambda n: ("ok", 75, 60), 20, fail_writes=True)
-    ok.append(check("5 EC write failures: gives up with rc=1",
-                    rc == 1 and "giving up" in out and out.count("write failed") == 5))
-    rc, w, r, out = run(lambda n: ("readfail",), 8, fail_writes=True)
+
+    def fail_all(n, off):
+        return True
+
+    rc, w, r, out = run(lambda n: ("ok", 75, 60), 20, fail_writes=fail_all)
+    ok.append(check("both EC writes fail: gives up on tick five",
+                    rc == 1 and FakeRig.insts[0].n == 5 and out.count("write failed") == 10))
+
+    def alternating(n):
+        # Both setpoints change every tick, so the healthy fan always writes.
+        return ("ok", 75, 60) if n % 2 else ("ok", 90, 90)
+
+    for broken, healthy in ((CPU, GPU), (GPU, CPU)):
+        rc, w, r, out = run(alternating, 10, fail_writes=lambda n, off: off == broken)
+        ok.append(check("0x%02X fails five times despite successful writes to 0x%02X"
+                        % (broken, healthy),
+                        rc == 1 and FakeRig.insts[0].n == 5 and out.count("write failed") == 5
+                        and [off for off, _ in w] == [healthy] * 5, str(w)))
+
+    # Four failures, a successful write, then four more must not trigger exit.
+    rc, w, r, out = run(lambda n: ("ok", 101, 60) if n == 5 else ("ok", 75, 60), 9,
+                        fail_writes=lambda n, off: off == CPU and 1 <= n <= 9 and n != 5)
+    ok.append(check("a successful write clears that fan's failure streak",
+                    rc == 0 and out.count("write failed") == 8 and (CPU, 100) in w))
+    rc, w, r, out = run(lambda n: ("readfail",), 8, fail_writes=fail_all)
     ok.append(check("EC gone: failed fail-safe writes give up too",
                     rc == 1 and "giving up" in out
                     and out.count("fail-safe write failed") >= 5, str(w)))
