@@ -22,6 +22,7 @@ oc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oc)
 oc.LOCK = tempfile.mktemp()
 oc.FAN_OVERRIDE = tempfile.mktemp()
+oc.HP_CURVE_FLAG = tempfile.mktemp()
 oc.MODE_FILE = tempfile.mktemp()   # the daemon picks its curve by stored mode
 open(oc.MODE_FILE, "w").write("auto\n")
 oc.sd_notify = lambda msg: None
@@ -43,15 +44,19 @@ class FakeRig:
     script = None
     ticks = 0
     fail_writes = None
+    hp_speed = 73
 
     def __init__(self, *a, **k):
         self.regs = bytearray([12, 12, 12, 12])
         self.writes = []
+        self.ec_temps = (60, 50)
         self.n = 0
         self.hp = None
         FakeRig.insts.append(self)
 
     def ec_read(self, off, n=1):
+        if off in (0x58, 0xB7):
+            return bytes([self.ec_temps[off == 0xB7]])
         return bytes(self.regs[off - 0x2C:off - 0x2C + n])
 
     def ec_write(self, off, v):
@@ -59,8 +64,8 @@ class FakeRig:
             raise OSError("EIO")
         self.writes.append((off, v))
         self.regs[off - 0x2C] = v
-        if off - 0x2C + 2 < 4:
-            self.regs[off - 0x2C + 2] = v        # readback follows the setpoint
+        # the readback follows the setpoint, or HP's curve once released
+        self.regs[off - 0x2C + 2] = v if v != 255 else FakeRig.hp_speed
 
     def temps(self):
         self.n += 1
@@ -69,6 +74,7 @@ class FakeRig:
         step = FakeRig.script(self.n)
         if step[0] == "readfail":
             raise OSError("EIO")
+        self.ec_temps = step[3:] or (60, 50)
         return step[1], step[2], bytes(self.regs)
 
     def open(self):
@@ -214,6 +220,45 @@ def main():
     rc, w, r, out = run(lambda n: ("ok", 60, 60), 3)
     ok.append(check("a daemon start clears manual speeds (always begins on the curve)",
                     (CPU, 50) not in w and (CPU, 16) in w, str(w)))
+    # ---- HP's curve in a hot spell -------------------------------------------
+    def spell(hot, start=2, end=12, cool=(60, 60, 60, 50)):
+        return lambda n: ("ok",) + (hot if start <= n < end else cool)
+
+    rc, w, r, out = run(spell((87, 60, 88, 55)), 16)
+    ok.append(check("EC CPU 88 C for 3 s: both fans go to HP's curve, then come back",
+                    w == [(CPU, 16), (GPU, 16), (CPU, 50), (CPU, 255), (GPU, 255), (CPU, 20), (GPU, 16)]
+                    and "HP's curve runs 0x2C and 0x2D" in out and "runs no fan" in out
+                    and not os.path.exists(oc.HP_CURVE_FLAG), str(w)))
+    rc, w, r, out = run(spell((87, 60, 88, 55), end=4), 8)
+    ok.append(check("a 2 s burst changes nothing", all(v != 255 for _, v in w), str(w)))
+    rc, w, r, out = run(spell((60, 80, 60, 83)), 8)
+    ok.append(check("GPU 83 C on the EC releases both fans", w[-2:] == [(CPU, 255), (GPU, 255)], str(w)))
+    rc, w, r, out = run(spell((95, 60, 93, 55)), 8)
+    ok.append(check("a fan our curve runs faster stays ours (CPU 80 %, GPU to HP)",
+                    (CPU, 255) not in w and (CPU, 80) in w and (GPU, 255) in w, str(w)))
+    open(oc.MODE_FILE, "w").write("perf\n")
+    rc, w, r, out = run(spell((92, 60, 93, 55)), 8)
+    open(oc.MODE_FILE, "w").write("auto\n")
+    ok.append(check("perf is louder than HP when hot: nothing is released",
+                    all(v != 255 for _, v in w) and (GPU, 95) in w, str(w)))
+    rc, w, r, out = run_manual({"cpu": 20}, spell((87, 60, 88, 55)), 8)
+    ok.append(check("a manual speed stays, the other fan goes to HP",
+                    (CPU, 255) not in w and (GPU, 255) in w, str(w)))
+    rc, w, r, out = run(lambda n: ("ok", 101, 60, 100, 60) if n >= 6 else ("ok", 87, 60, 88, 55), 9)
+    ok.append(check("100 C takes the fans back at 100 %", w[-2:] == [(CPU, 100), (GPU, 100)], str(w)))
+    rc, w, r, out = run(lambda n: ("readfail",) if n >= 6 else ("ok", 87, 60, 88, 55), 10)
+    ok.append(check("read failures on HP's curve still force 100 %",
+                    (CPU, 100) in w and (GPU, 100) in w, str(w)))
+    FakeRig.hp_speed = 30
+    rc, w, r, out = run(lambda n: ("ok", 87, 60, 88, 55), 40)
+    FakeRig.hp_speed = 73
+    ok.append(check("HP measured slower than us: taken back once, not retried while hot",
+                    w[-1] == (CPU, 50) and w.count((CPU, 255)) == 1 and "gives 0x2C only 30%" in out
+                    and (GPU, 255) in w, str(w)))
+    oc.hp_curve_flag(True)
+    ok.append(check("released on purpose still counts as owned", oc.fans_owned([255, 255])))
+    oc.release_latch(FakeRig())
+    ok.append(check("the final release clears that mark", not oc.fans_owned([255, 255])))
     print("\n%d/%d passed" % (sum(ok), len(ok)))
     return 0 if all(ok) else 1
 

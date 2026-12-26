@@ -51,6 +51,7 @@ Both write `255`. The redundancy is deliberate.
 | 5 failed EC writes → exit, then `255` | an EC that stops answering must not leave the daemon spinning |
 | 5 failed **fail-safe** writes → exit too | otherwise the daemon stays alive with a frozen latch |
 | manual speed honoured at any temperature | the user asked for that speed |
+| EC sensors hot → a fan HP would run faster is released (`255`) until it cools | HP's curve reacts sooner than ours near 90 °C, see below |
 | 100 °C → both fans at 100 % | last resort, even in manual mode |
 | `reset --raw` **not** model-gated | emergency release must work even if the DMI is unreadable |
 | `Restart=no` | a failed governor hands back to the EC and stays there |
@@ -67,6 +68,32 @@ a board that is readable but neither verified nor calibrated, omenctl never held
 fans, so there is nothing to release and the EC is not touched. Before that, starting
 the service on an unknown board was refused, but its stop path still wrote `255` to
 `0x2C` / `0x2D`.
+
+## HP's curve in a hot spell
+
+The EC's own curve was [read from its firmware](https://github.com/ismail-bahloul/myomen15/blob/main/ec-firmware.md)
+and matches the measured speeds. It has eight levels, from 2400/0 to 4200/4000 rpm
+(74 % / 73 %). It keeps being computed while omenctl holds the setpoints, and each fan
+is released on its own.
+
+| | EC CPU sensor `0x58` | EC GPU sensor `0xB7` |
+|---|---|---|
+| Hot after 3 s at | 88 °C | 83 °C |
+| Over below | 83 °C | 75 °C |
+
+- **Only when HP is faster.** Above 94 °C, or in `perf`, our curve asks for more than
+  HP's maximum and keeps the fan. Releasing it there would cool less.
+- **HP drives both fans together.** A hot CPU therefore also speeds up the GPU fan.
+- **Checked, not assumed.** If a released fan is still slower than our own demand after
+  15 s, omenctl takes it back until the machine has cooled. Another BIOS could carry
+  another curve.
+- **Side benefit.** A daemon killed during a hot spell leaves those fans on HP's curve
+  instead of frozen.
+- Manual speeds, the 100 °C rule and the read-failure rule are unchanged.
+- Verified on the 88D2 under Linux only. Calibrated boards and Windows do not use it.
+
+`HpHandoff` was compared with the firmware code run in a simulator. It has not yet been
+triggered on the real machine: a 108-minute session peaked at 82 °C on `0x58` and 70 °C on `0xB7`.
 
 ## Minimal reads
 

@@ -32,6 +32,8 @@ Safety contract, from the measurements in docs/research/safety.md:
       pings systemd's watchdog every tick. The fallback is the EC's own curve
       (255): steeper than ours -- ~50 % at 65 C -- so louder, never unsafe;
     * a failed EC read fails SAFE: both fans to 100 %;
+    * when the EC's own sensors run hot, a fan HP would run faster than our curve
+      is released to HP's curve until it cools (88D2 on Linux, see HpHandoff);
     * 5 consecutive failed writes to either fan trigger the stop path.
 
 The curves live in FANS below (ported from nbfc's `my-nbfc` config). CPU
@@ -40,7 +42,7 @@ on driver 615; calibrated in the P0 load campaign).
 
 EC traffic: every byte read through ec_sys is one ACPI-EC transaction (~170 us,
 under the EC lock shared with the kernel's ACPI). The loop therefore reads only
-the 4 setpoint/readback bytes + the GPU temp (~1 ms/tick) instead of the whole
+the 4 setpoint/readback bytes + 3 temperatures (~1.3 ms/tick) instead of the whole
 256-byte image (~44 ms/tick, measured 2026-10-03), through descriptors opened
 once.
 """
@@ -93,6 +95,7 @@ PLAUSIBLE_TEMP = (1.0, 120.0)   # outside this an EC read came back garbled
 FAN_OVERRIDE = "/run/omenctl/fans"   # manual speeds, "cpu=40" / "gpu=auto" lines
 OVERRIDE_MIN = 0           # % -- manual speeds span the EC's full 0-100 range
 FAN_KEYS = {"cpu": SET_CPU, "gpu": SET_GPU}
+HP_CURVE_FLAG = "/run/omenctl/hp-curve"   # exists while a hot fan is on HP's curve
 CURVE_FILE = os.environ.get("OMENCTL_CURVE_FILE", "/etc/omenctl/fans.json")
 
 stop = False
@@ -314,6 +317,75 @@ def step(thr, temp, idx):
     while idx > 0 and temp <= thr[idx][1]:
         idx -= 1
     return idx
+
+
+HP_CPU_TEMP, HP_GPU_TEMP = 0x58, 0xB7      # what HP's fan curve reads for each die
+HP_SETTLE = 15             # s -- a released fan has reached HP's speed by then
+
+
+class HpHandoff:
+    """When to let HP's own curve run a hot fan. Fed once per second.
+
+    HP's curve (docs/research/safety.md) keeps running in the EC while we hold the
+    setpoints, so a released fan goes straight to HP's level. It tops out near 74 %:
+    it is worth using only where our curve asks for less, never as a replacement."""
+    ENTER_CPU, LEAVE_CPU = 88, 83       # HP's direct jump, then its own way down
+    ENTER_GPU, LEAVE_GPU = 83, 75       # above any reading so far, 10 C below HP's protection
+    TICKS = 3                           # a one-second burst is not overheating
+
+    def __init__(self):
+        self.cpu = self.gpu = False
+        self.cpu_hits = self.gpu_hits = 0
+        self.speed = {}                 # setpoint register -> least % HP runs now
+        self.released = {}              # setpoint register -> seconds on HP's curve
+        self.refused = set()            # fans HP ran slower than we asked, until cool
+
+    def update(self, cpu, gpu):
+        """Take the EC's two temperatures. A dGPU that is off reads 0, so cold."""
+        self.cpu_hits = self.cpu_hits + 1 if cpu >= self.ENTER_CPU else 0
+        self.gpu_hits = self.gpu_hits + 1 if gpu >= self.ENTER_GPU else 0
+        self.cpu = self.cpu_hits >= self.TICKS or (self.cpu and cpu >= self.LEAVE_CPU)
+        self.gpu = self.gpu_hits >= self.TICKS or (self.gpu and gpu >= self.LEAVE_GPU)
+        # percent of 5700 and 5500 rpm, rounded down; HP raises both fans together
+        if self.gpu:
+            self.speed = {SET_CPU: 73, SET_GPU: 72}
+        elif self.cpu:
+            self.speed = ({SET_CPU: 70, SET_GPU: 69} if cpu >= self.ENTER_CPU
+                          else {SET_CPU: 59, SET_GPU: 56})
+        else:
+            self.speed = {}
+            self.refused.clear()
+
+    def target(self, reg, demand, readback):
+        """RESET_VALUE to give fan `reg` to HP this second, else `demand`."""
+        if reg in self.refused or self.speed.get(reg, 0) <= demand:
+            self.released.pop(reg, None)
+            return demand
+        waited = self.released[reg] = self.released.get(reg, 0) + 1
+        if waited > HP_SETTLE and readback < demand:
+            # another BIOS may carry another curve: trust the measured speed only
+            self.refused.add(reg)
+            del self.released[reg]
+            print("run: HP's curve gives 0x%02X only %d%%, keeping our %d%%"
+                  % (reg, readback, demand), flush=True)
+            return demand
+        return RESET_VALUE
+
+
+def hp_curve_flag(on):
+    """Tell `status` and the TUI that released setpoints are ours on purpose."""
+    with contextlib.suppress(OSError):
+        if on:
+            os.makedirs(os.path.dirname(HP_CURVE_FLAG), exist_ok=True)
+            with open(HP_CURVE_FLAG, "w"):
+                pass
+        else:
+            os.unlink(HP_CURVE_FLAG)
+
+
+def fans_owned(regs):
+    """Whether the daemon runs the fans, HP's curve in a hot spell included."""
+    return regs[0] != RESET_VALUE or os.path.exists(HP_CURVE_FLAG)
 
 
 class Rig:
@@ -757,6 +829,7 @@ def release_latch(rig):
     setpoints and read both back. Every release path (reset, the daemon's
     clean stop, the Windows supervisor) goes through here, so the contract
     lives in one place. True only if both read back 255."""
+    hp_curve_flag(False)
     ok = True
     for reg in (SET_CPU, SET_GPU):
         try:
@@ -1310,7 +1383,10 @@ def render(fans, cpu, gpu, regs, rpms, hist, width, paint, gpu_offset, ec57, pow
         warn = "!" if temp >= 85 else " "
         head = "%s %s  " % (paint("1", label),
                             paint("1;" + _temp_code(temp), "%4.0f°C%s" % (temp, warn)))
-        if setp == RESET_VALUE:
+        if setp == RESET_VALUE and fans_owned(regs):
+            rpm = rpms[0 if is_cpu else 1]
+            fan = paint(ORANGE, "HP curve (hot) %5s rpm" % (rpm if rpm is not None else "?"))
+        elif setp == RESET_VALUE:
             fan = paint(ORANGE, "EC auto (not owned by omenctl)")
         else:
             rpm = rpms[0 if is_cpu else 1]
@@ -1423,7 +1499,8 @@ def state_json(d):
     for i, (name, temp) in enumerate((("cpu", d["cpu"]), ("gpu", d["gpu"]))):
         fans[name] = {"temp_c": round(temp, 1),
                       "fan_percent": None if regs[i] == RESET_VALUE else regs[i],
-                      "fan_rpm": d["rpms"][i], "owned_by_omenctl": regs[i] != RESET_VALUE,
+                      "fan_rpm": d["rpms"][i], "owned_by_omenctl": regs[i] != RESET_VALUE or fans_owned(regs),
+                      "hp_curve": regs[i] == RESET_VALUE and fans_owned(regs),
                       "manual": d["manual"].get(SET_CPU if i == 0 else SET_GPU)}
     return {
         "mode": p["mode"], "source": "ac" if p["ac"] else "battery",
@@ -2097,7 +2174,7 @@ def tui_main(stdscr, args):
             segs_at(yy, xx, segs, room)
 
     def fans_card(y, width):
-        owned = d["regs"][0] != RESET_VALUE
+        owned = fans_owned(d["regs"])
         card(y, 0, 4, width, "Fans", None,
              None if owned else ("· EC auto, not owned by omenctl (f to take over)", ORANGE))
         for i, (_key, label, reg, ri) in enumerate(FAN_ROWS):
@@ -2108,12 +2185,15 @@ def tui_main(stdscr, args):
                 manual_v = drag["val"]
             # with the daemon stopped the EC decides: no speed of ours is in effect
             known = owned or dragged
+            on_hp = owned and manual_v is None and d["regs"][ri] == RESET_VALUE
             value = (OVERRIDE_MIN if not known
-                     else manual_v if manual_v is not None else d["regs"][ri])
+                     else manual_v if manual_v is not None else speed_now(i))
             selected = i == sel
             put(yy, 2, "▸" if selected else " ", attr("1;" + BLUE))
             put(yy, 4, label, attr("1") if selected else (0 if owned else attr("90")))
-            if manual_v is None:
+            if on_hp:
+                put(yy, 8, "● HP hot", attr(ORANGE))
+            elif manual_v is None:
                 put(yy, 8, "● auto", attr("" if owned else "90"))
             else:
                 put(yy, 8, "○ manual", attr(ORANGE if owned else "90"))
@@ -2140,7 +2220,7 @@ def tui_main(stdscr, args):
 
     def header(w):
         put(0, 1, "Omenctl", attr("1"))
-        owned = d["regs"][0] != RESET_VALUE
+        owned = fans_owned(d["regs"])
         shown_mode = pending_mode or d["power"]["mode"]
         x = 10
         for k, m in TUI_MODES:
@@ -2229,8 +2309,11 @@ def tui_main(stdscr, args):
 
     def speed_now(i):
         """Fan row i's speed: the manual one if set, else what the EC reports."""
-        manual = d["manual"].get(FAN_ROWS[i][2])
-        return manual if manual is not None else d["regs"][FAN_ROWS[i][3]]
+        manual, ri = d["manual"].get(FAN_ROWS[i][2]), FAN_ROWS[i][3]
+        if manual is not None:
+            return manual
+        # released: the setpoint says nothing, the readback next to it does
+        return d["regs"][ri + 2] if d["regs"][ri] == RESET_VALUE else d["regs"][ri]
 
     def store(i, value):
         """Write fan row i's manual speed (None = auto); the daemon applies it."""
@@ -2240,7 +2323,7 @@ def tui_main(stdscr, args):
         d["manual"] = overrides_read()
 
     def set_fan(i, value):
-        if d["regs"][0] == RESET_VALUE:
+        if not fans_owned(d["regs"]):
             return "the fan daemon is stopped: press f to start it"
         store(i, value)
         return "%s fan: %s" % (FAN_ROWS[i][1],
@@ -2307,7 +2390,7 @@ def tui_main(stdscr, args):
         elif bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
             for (yy, x0, x1, act) in list(buttons):
                 if my == yy and x0 <= mx < x1:
-                    if act[0] == "track" and d["regs"][0] != RESET_VALUE:
+                    if act[0] == "track" and fans_owned(d["regs"]):
                         sel = act[1]
                         val = pct_at(mx, act[2], act[3])
                         store(act[1], val)
@@ -2335,7 +2418,7 @@ def tui_main(stdscr, args):
         elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
             run_action(("mode", TUI_MODES[key - ord("1")][1]))
         elif key == ord("f"):
-            run_action(("fans", d["regs"][0] != RESET_VALUE))
+            run_action(("fans", fans_owned(d["regs"])))
         elif key in (curses.KEY_UP, curses.KEY_DOWN, 9):
             sel = 1 - sel
         elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_PPAGE, curses.KEY_NPAGE):
@@ -3975,6 +4058,10 @@ def cmd_run(args):
     perf_idx = {f["write_reg"]: initial_index(
         active_thr(i, "perf"), regs[f["write_reg"] - SET_CPU + 2])
         for i, f in enumerate(fans)}
+    # HP's curve was read and measured on this board only
+    hp = HpHandoff() if not IS_WIN and getattr(rig, "map", None) is None else None
+    hp_curve_flag(False)
+    on_hp = set()       # fans on HP's curve; logged on every change
     cur_mode = None     # mode whose curve is active; logged on every change
     notified = False
     read_fails = failsafe_fails = 0
@@ -3997,6 +4084,9 @@ def cmd_run(args):
             if not plausible_temps(cpu, gpu):
                 raise OSError("implausible EC temperature (cpu %g C, gpu %g C)"
                               % (cpu, gpu))
+            if hp:
+                hp_temps = [rig.ec_read(r)[0] for r in (HP_CPU_TEMP, HP_GPU_TEMP)]
+                hp.update(*(t if t <= PLAUSIBLE_TEMP[1] else 0 for t in hp_temps))
             read_fails = failsafe_fails = 0
         except OSError as e:
             read_fails += 1
@@ -4056,7 +4146,7 @@ def cmd_run(args):
             state[wr] = step(thr, temp, state[wr])     # keeps the curve state warm
             demands.append(thr[state[wr]][2])
         demands = coupled_demands(demands, mode)       # shared heatpipes (perf)
-        status = []
+        status, was_on_hp = [], set(on_hp)
         for i, f in enumerate(fans):
             wr = f["write_reg"]
             temp = temps[i]
@@ -4065,7 +4155,11 @@ def cmd_run(args):
             if wr in manual and not critical:
                 target, tag = manual[wr], " manual"
             target = min(target, f["speed_max"])
-            status.append("%s %d%%(%.0fC)%s" % (f["name"].split()[0], target, temp, tag))
+            if hp and not critical and wr not in manual:
+                target = hp.target(wr, target, regs[wr - SET_CPU + 2])
+            (on_hp.add if target == RESET_VALUE else on_hp.discard)(wr)
+            shown = "HP curve" if target == RESET_VALUE else "%d%%" % target
+            status.append("%s %s(%.0fC)%s" % (f["name"].split()[0], shown, temp, tag))
             current = regs[wr - SET_CPU]
             if current != target:
                 try:
@@ -4076,6 +4170,12 @@ def cmd_run(args):
                     write_fails[wr] += 1
                     print("write failed 0x%02X (%d): %s" % (wr, write_fails[wr], e),
                           flush=True)
+
+        if on_hp != was_on_hp:
+            hp_curve_flag(bool(on_hp))
+            print("run: HP's curve runs %s (EC: CPU %d C, GPU %d C)"
+                  % (" and ".join("0x%02X" % r for r in sorted(on_hp)) or "no fan",
+                     *hp_temps), flush=True)
 
         # Finish both setpoints, even if the first fan just hit its limit.
         if any(count >= 5 for count in write_fails.values()):
