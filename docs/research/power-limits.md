@@ -82,9 +82,11 @@ The second case is the HP firmware selecting its own power level. Traced on an
 |---|---|---|
 | 125-130 s after boot | `_Q8E`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
 | S3 resume | `PWLD`, then `_Q8E`, three `DPTC` calls each | 54/65/54 then 50/65/54 W, 54 W, 100 C |
+| GPU near 70 C for about 12 min | `_Q8E`, then three `DPTC` calls | 45/45/45 W, APU and Tctl unchanged |
+| GPU cool again for about 10 min | `_Q8F`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
 
-Later drifts to 45/45/45 and 35/35/35 W are in the journals too. They match the
-next levels of the same firmware table, but no trace has caught one yet.
+The last two rows come from one trial. Older journals show the same pattern, down to
+35/35/35 W. Which sensor the firmware uses, and its threshold, are not known.
 
 Watcher details:
 
