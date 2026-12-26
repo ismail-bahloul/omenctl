@@ -157,6 +157,23 @@ def tune_test():
     assert oc.tuned_profile("ac") is oc.PROFILES["ac"]
     assert oc.PROFILES["perf"]["nvidia"][1] == ["-lgc", "500,2100"], "built-ins untouched"
 
+    put('{"quiet": {"gpu": "500-1200"}}')
+    old = oc.source_profile, oc.apply_profile
+    try:
+        used = []
+        oc.apply_profile = lambda name, ops, boost=True: used.append((name, boost))
+        for source in ("ac", "battery"):
+            oc.source_profile = lambda s=source: s
+            for mode in oc.MODES:
+                oc.apply_mode(mode, None)
+        assert used == [("ac", True), ("quiet", False), ("battery", True), ("perf", True),
+                        ("battery", True), ("battery", False), ("battery", True),
+                        ("perf", True)], used
+    finally:
+        oc.source_profile, oc.apply_profile = old
+    assert oc.tuned_profile("quiet")["nvidia"][1] == ["-lgc", "500,1200"]
+    assert oc.tuned_profile("ac") is oc.PROFILES["ac"], "quiet is tuned on its own"
+
     old_int = oc.read_int
     try:
         oc.read_int = lambda path: 5000000                # a faster CPU than the 5800H

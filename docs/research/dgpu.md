@@ -83,7 +83,21 @@ and +150 only ran for seconds at a time. The offset survives
 `--lock-gpu-clocks`, `--reset-gpu-clocks` and the end of the process that set it.
 Whether it survives `D3cold` was not tested.
 
-`omenctl tune ac gpu=500-1200 gpu_offset=50` sets both. The offset stops at
+On 2026-12-26 every result of four CUDA loads was compared bit for bit with stock, with
+Dynamic Boost on (95 W limit). +225 gave wrong results under a 1500 MHz cap and +250 under
+1800, with no driver error either time. +200 held for 3 min 20 s. +150 held for 3 minutes
+under 1500 MHz, and for about a minute each at 1200 and 2100. Speed is against stock:
+
+| Clock cap | Offset | Power | Speed |
+|---|---:|---:|---:|
+| 2100 MHz | 0 | 95 W | 100 % |
+| 2100 MHz | +150 | 95 W | 104 % |
+| 1500 MHz | +150 | 87-89 W | 103 % |
+| 1200 MHz | +150 | 79 W | 93-94 % |
+
+That is one card, and still no game.
+
+`omenctl tune quiet gpu=500-1200 gpu_offset=50` sets both. The offset stops at
 +150 because omenctl re-applies it at boot: an unstable one would come back after
 every crash.
 

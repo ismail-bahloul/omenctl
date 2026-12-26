@@ -36,12 +36,13 @@ limits to HP's firmware.
 
 ## Tune the profiles
 
-Three profiles sit behind the four modes:
+Four profiles sit behind the four modes:
 
 | Profile | Used by |
 |---|---|
 | `perf` | mode `perf` |
-| `ac` | modes `auto` and `quiet`, plugged in |
+| `ac` | mode `auto`, plugged in |
+| `quiet` | mode `quiet`, plugged in. Same values as `ac` until you change them |
 | `battery` | mode `eco`, and `auto` or `quiet` on battery |
 
 ```sh
@@ -72,12 +73,13 @@ heat together with a lower `gpu` range; alone, the card uses the margin to run
 faster. Expect a few degrees at most ([numbers](research/dgpu.md#undervolt-an-nvml-offset-under-a-clock-cap)):
 
 ```sh
-sudo omenctl tune ac gpu=500-1200 gpu_offset=50
+sudo omenctl tune quiet gpu=500-1200 gpu_offset=50
 ```
 
 Every chip is different. Go up in small steps and run a heavy game or GPU job each
-time: too much offset crashes the driver or corrupts results. The offset comes back
-at every boot, until `sudo omenctl tune ac gpu_offset=0`.
+time: too much offset corrupts results or crashes the driver, and the wrong results
+can come first, without any error. The offset comes back
+at every boot, until `sudo omenctl tune quiet gpu_offset=0`.
 
 Nothing above the built-in `perf` values (54 W, 65 W peak, 90 °C) was tested, so
 omenctl prints a note when you go there. The upper bounds are omenctl's own, not

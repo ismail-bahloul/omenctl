@@ -2837,6 +2837,8 @@ PROFILES = {
         "wifi_ps": "on", "igpu_dpm": "low",   # ~-3 W idle, costs CPU memory bandwidth
     },
 }
+# Mode quiet, plugged in: the same envelope, but tuned on its own (a lower GPU clock...).
+PROFILES["quiet"] = dict(PROFILES["ac"])
 
 # What `omenctl tune` changes on top of PROFILES, in /etc/omenctl/profiles.json:
 # {"version": 1, "perf": {"slow": 45, "gpu": "500-1800"}}. Same names and values
@@ -3619,18 +3621,15 @@ def source_profile():
 def mode_profile(mode):
     """The PROFILES entry a mode resolves to right now."""
     return ("perf" if mode == "perf" else
-            "battery" if mode == "eco" else source_profile())
+            "battery" if mode == "eco" or source_profile() != "ac" else
+            "quiet" if mode == "quiet" else "ac")
 
 
 def apply_mode(mode, ops):
     """auto = the envelope of the power source; quiet = auto with boost off;
     eco = the battery envelope whatever the source; perf = everything unlocked.
     Returns True when the read-back matched (or the run was a dry run)."""
-    if mode == "perf":
-        return apply_profile("perf", ops)
-    elif mode == "eco":
-        return apply_profile("battery", ops)
-    return apply_profile(source_profile(), ops, boost=(mode != "quiet"))
+    return apply_profile(mode_profile(mode), ops, boost=(mode != "quiet"))
 
 
 def log_boot_limits():
@@ -3766,7 +3765,7 @@ def cmd_profile(args):
 
 
 TUNE_HELP = """\
-profiles: perf (mode perf), ac (auto and quiet, plugged in),
+profiles: perf (mode perf), ac (auto, plugged in), quiet (quiet, plugged in),
           battery (eco, and auto or quiet on battery)
 
 settings:
@@ -3783,7 +3782,7 @@ examples:
   omenctl tune                          show every profile
   omenctl tune perf slow=45 stapm=45 fast=55 tctl=85
   omenctl tune battery cpu=2000 -n      check it, change nothing
-  omenctl tune ac gpu=500-1200 gpu_offset=50
+  omenctl tune quiet gpu=500-1200 gpu_offset=50
   omenctl tune perf reset               back to the built-in values
 
 The CPU values and gpu_offset are read back after every apply. Watt limits need an AMD CPU.
