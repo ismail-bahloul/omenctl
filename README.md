@@ -29,6 +29,7 @@ changes them.
 - **Your own fan curves.** A live editor, and a steeper curve for `perf`.
 - **A charge limit.** `omenctl charge 80` stops the battery at 80 % while plugged in
   (board `88D2`, Linux).
+- **Keyboard light.** `omenctl keyboard off` (board `88D2`, Linux).
 - **Live numbers.** Watts and amps next to their limits, in the terminal or as JSON.
 - **Fails safe.** If omenctl stops or crashes, the laptop takes its fans back.
 

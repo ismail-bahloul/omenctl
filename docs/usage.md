@@ -9,6 +9,7 @@ sudo omenctl profile auto|quiet|eco|perf     # power mode
 sudo omenctl tune perf stapm=45 slow=45      # change a profile's limits
 sudo omenctl fan cpu|gpu|all 40|auto         # manual fan speed, in %
 sudo omenctl charge 80|off                   # stop charging at a level
+sudo omenctl keyboard on|off|toggle          # keyboard light
 sudo omenctl curve cpu|gpu                   # edit a fan curve
 sudo omenctl start|stop|restart              # the fan daemon
 sudo omenctl doctor                          # read-only health check
@@ -124,6 +125,18 @@ board `88D2` only.
 HP's firmware does the check, and it takes about 16 seconds. omenctl only reads the
 result. A fan set to 0 % is not an alarm. How it works:
 [safety notes](research/safety.md#a-fan-that-stops).
+
+## Keyboard light
+
+```sh
+sudo omenctl keyboard off      # or on, or toggle
+sudo omenctl keyboard          # show the state
+```
+
+This does the same as the keyboard light key, and the key keeps working. There are no
+brightness levels and no colours: this keyboard is plain white. omenctl does not save
+the choice. Linux and board `88D2` only. It needs `/dev/mem`, which the kernel can block
+when Secure Boot is on.
 
 ## Is the NVIDIA GPU asleep?
 

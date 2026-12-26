@@ -475,7 +475,8 @@ def capability_gate_test():
                 "restart", "enable", "disable", "reset"):
         assert oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
     assert not oc.command_needs_fan_board(SimpleNamespace(cmd="reset", raw=True))
-    for cmd in ("status", "doctor", "probe", "profile", "boost", "watch", "charge"):
+    for cmd in ("status", "doctor", "probe", "profile", "boost", "watch", "charge",
+                "keyboard"):
         assert not oc.command_needs_fan_board(SimpleNamespace(cmd=cmd, raw=False)), cmd
     print("PASS  capability gate: fan commands gated; status degraded, power/probe not")
 
@@ -829,6 +830,71 @@ def fan_alarm_test():
     print("PASS  fan alarm: told once, kept until a session is open, no writes, other boards")
 
 
+def keyboard_test():
+    """The keyboard light on a fake EC memory: one byte written, nothing else."""
+    from types import SimpleNamespace
+    names = ("DEV_MEM", "KBD_WINDOW", "model_verified", "time")
+    old = {n: getattr(oc, n) for n in names}
+    path = tempfile.mktemp()
+    blank = bytearray(0x1000)
+    blank[0x8FE] = blank[0x8FF] = 1
+
+    def put(image):
+        with open(path, "wb") as f:
+            f.write(image)
+
+    def get():
+        with open(path, "rb") as f:
+            return f.read()
+
+    def ec_applies(_seconds):
+        image = bytearray(get())
+        image[0x8FE] = image[0x8FF]
+        with open(path, "r+b") as f:            # in place: the file is mapped
+            f.write(image)
+
+    def run(state=None, rc=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            assert oc.cmd_keyboard(SimpleNamespace(state=state)) == rc, out.getvalue()
+        return out.getvalue()
+    try:
+        oc.DEV_MEM, oc.KBD_WINDOW = path, 0
+        oc.model_verified = lambda: True
+        oc.time = SimpleNamespace(sleep=ec_applies)
+        put(blank)
+        assert "light on" in run() and get() == blank, "reading writes nothing"
+        for state, value in (("off", 0), ("off", 0), ("on", 1), ("toggle", 0), ("toggle", 1)):
+            assert ("on" if value else "off") in run(state)
+            want = bytearray(blank)
+            want[0x8FE] = want[0x8FF] = value
+            assert get() == want, "only the light changed"
+
+        for off, value in ((0x3E2, 2), (0x8FF, 0x80), (0x8FE, 0xFF)):
+            odd = bytearray(blank)
+            odd[off] = value
+            put(odd)
+            run("off", rc=1)
+            assert get() == odd, "unexpected bytes: refused before writing"
+
+        put(blank)
+        oc.time = SimpleNamespace(sleep=lambda s: None)
+        assert "did not apply" in run("off", rc=1)
+        put(blank)
+        oc.model_verified = lambda: False
+        run("off", rc=1)
+        assert get() == blank, "another board: refused"
+        oc.model_verified = lambda: True
+        oc.DEV_MEM = path + "-missing"
+        run("off", rc=1)
+    finally:
+        for name, value in old.items():
+            setattr(oc, name, value)
+        if os.path.exists(path):
+            os.unlink(path)
+    print("PASS  keyboard light: on, off, toggle, one byte only, refusals")
+
+
 def main():
     expected_test()
     verify_test()
@@ -844,6 +910,7 @@ def main():
     dgpu_state_test()
     charge_test()
     fan_alarm_test()
+    keyboard_test()
     return 0
 
 

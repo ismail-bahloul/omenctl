@@ -16,6 +16,7 @@ Yes: works. Partial: limited or read-only. No: refused.
 | Undervolt the CPU | none | No SMU refusal |
 | Undervolt the dGPU | `omenctl tune ac gpu=500-1200 gpu_offset=50` | Yes (Linux; test your own value) |
 | Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | Yes |
+| Turn the keyboard light on or off | `omenctl keyboard on\|off\|toggle` | Yes |
 | Change keyboard RGB | none | No |
 | Cap battery charging | `omenctl charge 80`, on top of EC mode 3. HP's *Adaptive Battery Extender* stays BIOS-only | Yes |
 | Modify or flash the BIOS | none | No |

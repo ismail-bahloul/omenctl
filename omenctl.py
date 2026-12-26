@@ -24,6 +24,7 @@ Subcommands:
     tune     set the watts, Tctl and clocks of a profile (profiles.json).
     boost    CPU boost on|off (persistent; off caps at the 3.2 GHz base clock).
     charge   stop charging at a level you choose (held by omenctl-watch).
+    keyboard  keyboard light on|off|toggle.
 
 Safety contract, from the measurements in docs/research/safety.md:
 
@@ -4013,6 +4014,56 @@ def cmd_charge(args):
     return 0
 
 
+# --------------------------------------------------------------- keyboard --
+# The 88D2's white keyboard light is one byte of the EC's memory: 1 on, 0 off. The
+# Fn-row key flips the same byte, and the EC applies a change within 10 ms (checked by
+# eye, 2026-12-26). It is not one of the 256 ACPI registers, so ec_sys cannot reach it:
+# it sits in the window that the BIOS declares as H2RA. Only that byte is ever written.
+
+DEV_MEM, KBD_WINDOW, KBD_SIZE = "/dev/mem", 0xFE700000, 0x1000
+KBD_WANTED, KBD_APPLIED = 0x8FF, 0x8FE
+KBD_TYPE = 0x3E2            # ACPI byte 0xE2 (KBT0): 0 = plain white
+
+
+def keyboard_light(state=None):
+    """Read the keyboard light, or set it: True, False or "toggle". -> True when on.
+    OSError when the bytes do not look as expected, before anything is written."""
+    import mmap
+    fd = os.open(DEV_MEM, (os.O_RDONLY if state is None else os.O_RDWR) | os.O_SYNC)
+    try:
+        window = mmap.mmap(fd, KBD_SIZE, offset=KBD_WINDOW, access=mmap.ACCESS_READ
+                           if state is None else mmap.ACCESS_WRITE)
+    finally:
+        os.close(fd)
+    with window as ec:
+        if ec[KBD_TYPE] != 0 or ec[KBD_WANTED] > 1 or ec[KBD_APPLIED] > 1:
+            raise OSError("the EC does not describe a plain white keyboard light")
+        if state is not None:
+            want = int(not ec[KBD_WANTED] if state == "toggle" else state)
+            ec[KBD_WANTED] = want
+            for _ in range(20):
+                if ec[KBD_APPLIED] == want:
+                    break
+                time.sleep(0.01)
+            else:
+                raise OSError("the EC did not apply the change")
+        return bool(ec[KBD_APPLIED])
+
+
+def cmd_keyboard(args):
+    if IS_WIN or not model_verified():
+        print("omenctl keyboard: only on Linux, on the board it was measured on (%s)"
+              % "/".join(SUPPORTED_BOARDS), file=sys.stderr)
+        return 1
+    try:
+        on = keyboard_light({"on": True, "off": False}.get(args.state, args.state))
+    except OSError as e:
+        print("omenctl keyboard: %s" % e, file=sys.stderr)
+        return 1
+    print("keyboard light %s" % ("on" if on else "off"))
+    return 0
+
+
 # -------------------------------------------------------------- fan alarm --
 # On the 88D2 the EC compares the speed it asks for with the one it measures. A fan
 # that should turn and reads 0 rpm is stopped and started again every 3 s; after 16 s
@@ -5331,6 +5382,10 @@ def main():
     p = sub.add_parser("charge", help="stop charging at a level: charge 80, or off")
     p.add_argument("level", nargs="?", type=charge_percent, metavar="PERCENT|off")
     p.set_defaults(func=cmd_charge)
+
+    p = sub.add_parser("keyboard", help="keyboard light: on|off|toggle")
+    p.add_argument("state", nargs="?", choices=["on", "off", "toggle"])
+    p.set_defaults(func=cmd_keyboard)
 
     for name, text in (("start", "take the fans (start the daemon)"),
                        ("stop", "stop the daemon: the EC takes the fans back"),
