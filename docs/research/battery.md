@@ -7,8 +7,8 @@ Three different things hide behind "charge control" on this machine:
 3. **`SHEN`**, the bit behind the BIOS *Adaptive Battery Extender* option.
 
 They are not the same lever. The third is HP's own cap. The second only turns charging
-off, but with a program that watches the level it makes a real limit: that is
-`omenctl charge`. The first explains why the OS cannot see HP's cap.
+off. The EC also has a limit of its own, with a level, outside the ACPI registers:
+`omenctl charge` uses both. The first explains why the OS cannot see HP's cap.
 
 ## Capacities
 
@@ -150,9 +150,10 @@ on 2026-12-26, plugged in all along:
 
 On a full pack it changes nothing visible, which is why an earlier test called it inert.
 
-The mode has no level of its own. `omenctl charge` adds it: `omenctl-watch` reads the
-level every 10 s, sets mode 3 at the limit, and clears it 5 points below. It checks bit
-`0x10` after each write, and clears the mode if the EC did not confirm.
+The mode has no level of its own. `omenctl charge` adds it above 90 %, and wherever the
+EC's own limit below cannot be used: `omenctl-watch` reads the level every 10 s, sets
+mode 3 at the limit, and clears it 5 points below. It checks bit `0x10` after each write,
+and clears the mode if the EC did not confirm.
 
 | Case | What happens |
 |---|---|
@@ -162,6 +163,28 @@ level every 10 s, sets mode 3 at the limit, and clears it 5 points below. It che
 | CPU and GPU load, 28 W + 76 W | same power and clocks with and without the hold, on a full pack |
 | Peaks above the adapter's limit | the battery-assist rule in the EC code does not look at the mode. Simulated only |
 | Mode 2 set by another tool | left alone |
+
+### The EC's own limit
+
+Byte `0x475` of the EC's memory, seen through the H2RA window at `0xFE700000`: bit 7 turns
+it on, the low bits are the level, 20 to 90 %. `0x476` says what the EC does: `0x10`
+charging, `0x20` discharging, `0x40` holding. Read from the firmware, then measured on
+2026-12-26:
+
+| Battery | What the EC does |
+|---|---|
+| below the level | charges, and stops at the level (62 to 80 %, measured) |
+| at the level | 0 mA, "Not charging" |
+| above | **runs the laptop from the battery** down to the level, and Linux sees no adapter |
+| adapter unplugged, even 7 s | **forgets the limit**, and does not restore it |
+| reboot, adapter in | keeps it |
+| sleep or power-off, adapter in | should keep it: read from the firmware, not tested |
+
+So omenctl turns it on only at or below the level, uses mode 3 above it, and sets it again
+when the adapter comes back. It is written only if the bytes around it look as expected.
+If the EC then ignores it, omenctl puts the byte back and uses mode 3. To turn it off, write
+`0x80`: the EC refuses that level and cleans up. Writing the idle value `0x3C` during a
+discharge would leave the laptop on its battery.
 
 ### What is reversible, and what does not persist
 

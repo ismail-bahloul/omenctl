@@ -3863,10 +3863,16 @@ def cmd_tune(args):
 
 
 # ----------------------------------------------------------------- charge --
-# A charge limit out of HP's "charge inhibit" mode (docs/research/battery.md). The EC
-# has no usable level of its own, so omenctl watches the level and turns that mode on
-# and off. A mode left behind is harmless: the adapter still runs the laptop, and the
-# EC drops the mode as soon as the adapter is unplugged.
+# Two means, both forgotten by the EC when the adapter is unplugged, so the watcher sets
+# them again (docs/research/battery.md):
+# - the EC's own limit, a byte outside the 256 ACPI registers. The EC keeps to it alone.
+#   But above that level it runs the laptop from the battery down to it, so omenctl
+#   only turns it on at or below the level;
+# - HP's "charge inhibit" mode, which stops charging and nothing else. It has no level:
+#   omenctl turns it on and off. Used above the level, over 90 %, and where the EC's
+#   limit is not recognised.
+
+DEV_MEM, EC_WINDOW, EC_WINDOW_SIZE = "/dev/mem", 0xFE700000, 0x1000
 
 MBDC = 0xA6                 # low five bits: the charge mode; bit 4 is set by the EC
 CHARGE_HOLD = 0x0C          # mode 3: do not charge
@@ -3877,6 +3883,64 @@ CHARGE_EVERY = 10.0         # s -- how often the watcher looks at the level
 CHARGE_RETRY = 300.0        # s -- after the EC refused
 CHARGE_FILE = "/var/lib/omenctl/charge-limit"
 CHARGE_LOCK = "/run/omenctl-charge.lock"
+
+EC_LIMIT, EC_LIMIT_STATE = 0x475, 0x476     # 0x80 | level; what the EC does with it
+EC_GAUGE = 0x396                            # %, what the EC compares with the level
+EC_POWER, EC_ADAPTER = 0x340, 0x08
+EC_LIMIT_ON, EC_LIMIT_IDLE = 0x80, 0x3C
+EC_LIMIT_CLEAR = 0x80       # a level the EC refuses: it resets the byte and ends a discharge
+EC_LIMIT_RANGE = (20, 90)   # % -- what the EC accepts
+ec_limit_refused = False    # set once: this EC does not answer as expected
+
+
+@contextlib.contextmanager
+def ec_window(write=False):
+    """The EC's memory 0x000-0xFFF, that the BIOS declares as H2RA. ACPI register NN is
+    byte 0x3NN of it."""
+    import mmap
+    fd = os.open(DEV_MEM, (os.O_RDWR if write else os.O_RDONLY) | os.O_SYNC)
+    try:
+        window = mmap.mmap(fd, EC_WINDOW_SIZE, offset=EC_WINDOW,
+                           access=mmap.ACCESS_WRITE if write else mmap.ACCESS_READ)
+    finally:
+        os.close(fd)
+    with window:
+        yield window
+
+
+def ec_limit_known(ec, mbdc):
+    """Whether the bytes look like the limit of the firmware this was read from."""
+    level = ec[EC_LIMIT]
+    low, high = EC_LIMIT_RANGE
+    return (ec[0x300 + MBDC] == mbdc and ec[EC_GAUGE] <= 100
+            and (level == EC_LIMIT_IDLE or level & EC_LIMIT_ON and low <= level & 0x7F <= high)
+            and ec[EC_LIMIT_STATE] in (0, 0x10, 0x20, 0x40, 0x80))
+
+
+def ec_limit_set(ec, level):
+    """Turn the EC's limit on. False, with the byte put back, if the EC ignores it."""
+    ec[EC_LIMIT] = EC_LIMIT_ON | level
+    for _ in range(50):             # the EC looks at it once a second
+        time.sleep(0.1)
+        if ec[EC_LIMIT] != EC_LIMIT_ON | level:
+            return False            # the EC refused the level, or the adapter just left
+        if ec[EC_LIMIT_STATE] in (0x10, 0x40):
+            return True
+    ec[EC_LIMIT] = EC_LIMIT_CLEAR
+    time.sleep(2)
+    if ec[EC_LIMIT] == EC_LIMIT_CLEAR:
+        ec[EC_LIMIT] = EC_LIMIT_IDLE
+    return False
+
+
+def ec_limit_clear(ec):
+    ec[EC_LIMIT] = EC_LIMIT_CLEAR
+    for _ in range(50):
+        time.sleep(0.1)
+        if (ec[EC_LIMIT] == EC_LIMIT_IDLE and not ec[EC_LIMIT_STATE]
+                and not ec[0x300 + MBDC] & MBDC_DISCHARGE):
+            return
+    raise OSError("the EC did not drop its charge limit")
 
 
 def charge_limit():
@@ -3895,20 +3959,43 @@ def charge_wanted(limit, pct, held):
     return held and pct > limit - CHARGE_GAP
 
 
-def charge_step(rig, limit):
-    """Turn the hold on or off if needed. -> 'held', 'released', or None when nothing
-    changed. Raises OSError when the EC does not confirm, with the mode cleared."""
-    if source_profile() != "ac":
-        return None                 # nothing charges, and the EC clears the mode itself
+def charge_step(rig, limit, ec=None):
+    """Do what the limit needs now. `ec` is ec_window(), or None to do without the EC's
+    own limit. -> 'handed to the EC', 'held', 'released', or None when nothing changed.
+    Raises OSError when the EC does not confirm, with the mode cleared."""
+    global ec_limit_refused
     reg = rig.ec_read(MBDC)[0]
+    if ec is not None and (ec_limit_refused or not ec_limit_known(ec, reg)):
+        ec = None
+    on = ec is not None and ec[EC_LIMIT] & EC_LIMIT_ON
+    # A limit still on means the adapter is in, even while the EC runs from the battery
+    # to come down to its level, when Linux sees no adapter.
+    if not on and source_profile() != "ac":
+        return None                 # nothing charges, and the EC clears both by itself
+    own = ec is not None and limit is not None and limit <= EC_LIMIT_RANGE[1]
+    done = None
+    if on:
+        if own and ec[EC_LIMIT] == EC_LIMIT_ON | limit and ec[EC_GAUGE] <= limit:
+            return None
+        ec_limit_clear(ec)
+        reg, done = rig.ec_read(MBDC)[0], "released"
     if reg & MBDC_DISCHARGE:
-        return None                 # HP's forced discharge: someone else's
+        return done                 # HP's forced discharge: someone else's
     held = bool(reg & MBDC_INHIBIT)
-    bat = power_supply("Battery") or "/sys/class/power_supply/BAT0"
-    want = charge_wanted(limit, read_int(bat + "/capacity"), held)
-    if want == held:
-        return None
     idle = reg & 0xE0               # the other bits are not ours
+    if own and ec[EC_GAUGE] <= limit:
+        if held:
+            rig.ec_write(MBDC, idle)        # it would win over the limit
+        if ec_limit_set(ec, limit):
+            return "handed to the EC"
+        if not ec[EC_POWER] & EC_ADAPTER:
+            return None             # unplugged meanwhile
+        print("charge limit: the EC does not keep it, omenctl does", flush=True)
+        ec_limit_refused, own, held = True, False, False
+    bat = power_supply("Battery") or "/sys/class/power_supply/BAT0"
+    want = own or charge_wanted(limit, read_int(bat + "/capacity"), held)
+    if want == held:
+        return done
     if not want:
         rig.ec_write(MBDC, idle)
         return "released"
@@ -3926,13 +4013,24 @@ def charge_sync(limit):
     under the lock: a watcher tick cannot bring back a limit that was just removed."""
     if not os.path.isdir("/sys/module/ec_sys"):
         subprocess.run(["modprobe", "ec_sys", "write_support=1"], stderr=subprocess.DEVNULL)
-    with open(CHARGE_LOCK, "w") as lock:
+    with open(CHARGE_LOCK, "w") as lock, contextlib.ExitStack() as opened:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rig = open_rig(0, writable=True)
-        try:
-            return charge_step(rig, limit())
-        finally:
-            rig.close()
+        opened.callback(rig.close)
+        ec = None
+        if model_verified():
+            with contextlib.suppress(OSError):      # no /dev/mem: the mode does it alone
+                ec = opened.enter_context(ec_window(write=True))
+        return charge_step(rig, limit(), ec)
+
+
+def ec_keeps(limit):
+    """Whether the EC holds this limit by itself right now."""
+    try:
+        with ec_window() as ec:
+            return ec[EC_LIMIT] == EC_LIMIT_ON | limit
+    except OSError:
+        return False
 
 
 class ChargeKeeper:
@@ -3972,8 +4070,8 @@ def charge_percent(value):
 
 def cmd_charge(args):
     """Show, set or remove the charge limit. `release` is the watch unit's stop path: it
-    ends a hold but keeps the limit. At shutdown it leaves the hold in place, so that
-    a laptop switched off on its charger is not filled up."""
+    ends a hold but keeps the limit. At shutdown it leaves the EC as it is, so that a
+    laptop switched off on its charger is not filled up."""
     def systemctl(*argv):
         try:
             return subprocess.run(["systemctl", *argv], capture_output=True, text=True,
@@ -4004,7 +4102,7 @@ def cmd_charge(args):
     bat = power_supply("Battery") or "/sys/class/power_supply/BAT0"
     print("limit %s, battery at %s%% (%s)" % (
         "off: charges to 100%" if limit is None else
-        "%d%%, charges again at %d%%" % (limit, limit - CHARGE_GAP),
+        "%d%%, kept by the EC" % limit if ec_keeps(limit) else "%d%%" % limit,
         read_int(bat + "/capacity"), sysfs(bat + "/status", "?")))
     if limit is not None and systemctl("is-active", "omenctl-watch.service") != "active":
         print("omenctl-watch.service is not running, and it is what holds the limit: "
@@ -4019,7 +4117,6 @@ def cmd_charge(args):
 # eye, 2026-12-26). It is not one of the 256 ACPI registers, so ec_sys cannot reach it:
 # it sits in the window that the BIOS declares as H2RA. Only that byte is ever written.
 
-DEV_MEM, KBD_WINDOW, KBD_SIZE = "/dev/mem", 0xFE700000, 0x1000
 KBD_WANTED, KBD_APPLIED = 0x8FF, 0x8FE
 KBD_TYPE = 0x3E2            # ACPI byte 0xE2 (KBT0): 0 = plain white
 
@@ -4027,14 +4124,7 @@ KBD_TYPE = 0x3E2            # ACPI byte 0xE2 (KBT0): 0 = plain white
 def keyboard_light(state=None):
     """Read the keyboard light, or set it: True, False or "toggle". -> True when on.
     OSError when the bytes do not look as expected, before anything is written."""
-    import mmap
-    fd = os.open(DEV_MEM, (os.O_RDONLY if state is None else os.O_RDWR) | os.O_SYNC)
-    try:
-        window = mmap.mmap(fd, KBD_SIZE, offset=KBD_WINDOW, access=mmap.ACCESS_READ
-                           if state is None else mmap.ACCESS_WRITE)
-    finally:
-        os.close(fd)
-    with window as ec:
+    with ec_window(write=state is not None) as ec:
         if ec[KBD_TYPE] != 0 or ec[KBD_WANTED] > 1 or ec[KBD_APPLIED] > 1:
             raise OSError("the EC does not describe a plain white keyboard light")
         if state is not None:

@@ -97,7 +97,7 @@ Run `sudo omenctl profile perf` (or your mode) to apply it.
 ## Charge limit
 
 ```sh
-sudo omenctl charge 80      # stop at 80 %, charge again at 75 %
+sudo omenctl charge 80      # stop at 80 %
 sudo omenctl charge         # show the limit and the battery level
 sudo omenctl charge off     # charge to 100 % again
 ```
@@ -106,12 +106,16 @@ For a laptop that stays plugged in. The adapter runs it while the battery rests,
 the system shows "Not charging". The limit is saved, accepts 50 to 95 %, and is off
 by default. Linux and board `88D2` only.
 
+- **Up to 90 %, the laptop's own controller (EC) keeps the limit**, once the battery is at
+  or below it. `omenctl charge` then says "kept by the EC". Over 90 %, omenctl turns
+  charging off itself, and on again 5 points below.
 - **It does not discharge.** Above the limit, the battery stays where it is until you
   unplug.
-- **`omenctl-watch` holds it.** If that service stops, charging starts again.
-- **Nothing watches while the laptop sleeps or is off.** If you leave it plugged in
-  below the limit, it charges to 100 %. Already at the limit, the hold should stay, but
-  that was read from the firmware and not tested.
+- **Unplugging the charger makes the EC forget the limit.** `omenctl-watch` sets it again
+  within 10 s of plugging back in. If that service stops, charging starts again.
+- **If you plug the charger in while the laptop sleeps or is off, it charges to 100 %.**
+  Left plugged in from before, the limit should hold, but that was read from the
+  firmware and not tested.
 - **Keep it at 65 % or more for heavy games.** From 50 % down, HP's firmware stops using
   the battery to help the adapter during peaks.
 

@@ -633,8 +633,13 @@ def charge_test():
     """The charge limit on a fake EC: levels, refusals, and who may release the hold."""
     from types import SimpleNamespace
     names = ("source_profile", "power_supply", "read_int", "sysfs", "time", "open_rig",
-             "model_verified", "CHARGE_FILE", "CHARGE_LOCK", "subprocess")
+             "model_verified", "CHARGE_FILE", "CHARGE_LOCK", "subprocess", "ec_window")
     old = {n: getattr(oc, n) for n in names}
+
+    @contextlib.contextmanager
+    def no_window(write=False):
+        raise OSError("no /dev/mem")
+        yield
 
     class World:
         now, source, pct, reg, answers, writes = 100.0, "ac", 70, 0x00, True, []
@@ -667,7 +672,7 @@ def charge_test():
     oc.sysfs = lambda path, default=None: "Charging"
     oc.read_int = lambda path: w.pct if path == "/bat/capacity" else real_int(path)
     oc.open_rig = lambda *a, **k: w
-    oc.model_verified = lambda: True
+    oc.model_verified, oc.ec_window = lambda: True, no_window
     oc.subprocess = SimpleNamespace(run=w.run, DEVNULL=None, SubprocessError=OSError)
     oc.time = SimpleNamespace(sleep=lambda s: None, monotonic=lambda: w.now)
 
@@ -760,6 +765,108 @@ def charge_test():
     print("PASS  charge limit: levels, unplug, shutdown, refusals, other modes and boards")
 
 
+def ec_limit_test():
+    """The EC's own charge limit, on a fake that follows the decoded firmware."""
+    from types import SimpleNamespace
+    names = ("source_profile", "power_supply", "read_int", "time", "ec_limit_refused")
+    old = {n: getattr(oc, n) for n in names}
+
+    class Ec(dict):
+        """Bytes of the EC memory. Each second of sleep, the EC looks at them once."""
+        obeys, clock, writes, drained = True, 0.0, 0, False
+
+        def __setitem__(self, at, value):
+            assert at == 0x475, "only the limit byte: %03X" % at
+            self.writes += 1
+            super().__setitem__(at, value)
+
+        def put(self, **bytes_):
+            self.update({int(k[1:], 16): v for k, v in bytes_.items()})
+
+        def sleep(self, seconds):
+            self.clock += seconds
+            if self.clock < 1 or not self.obeys:
+                return
+            self.clock = 0.0
+            level, gauge = self[0x475], self[0x396]
+            if not level & 0x80 or not 20 <= level & 0x7F <= 90:
+                self.put(x475=0x3C, x476=0, x3A6=self[0x3A6] & ~2)
+            elif gauge > level & 0x7F:
+                self.put(x476=0x20, x3A6=self[0x3A6] | 2)
+                self.drained = True
+            else:
+                self.put(x476=0x40 if gauge == level & 0x7F else 0x10, x3A6=self[0x3A6] & ~2)
+
+        def unplug(self):
+            self.put(x475=0x3C, x476=0, x3A6=0, x340=0x03)
+
+        # what charge_step() sees as the rig: the ACPI registers
+        def ec_read(self, off, n=1):
+            return bytes([self[0x300 + off]])
+
+        def ec_write(self, off, value):
+            assert off == 0xA6
+            self.put(x3A6=value | 0x10 if value & 0x08 else value & 0xE5)
+
+    def fresh(gauge, **more):
+        ec = Ec()
+        ec.put(x475=0x3C, x476=0, x3A6=0, x340=0x0B, x396=gauge)
+        ec.put(**more)
+        oc.time = SimpleNamespace(sleep=ec.sleep)
+        oc.read_int = lambda path: ec[0x396]
+        oc.source_profile = lambda: ("ac" if ec[0x340] & 8 and not ec[0x3A6] & 2 else "battery")
+        oc.ec_limit_refused = False
+        return ec
+
+    def step(ec, limit):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return oc.charge_step(ec, limit, ec)
+    oc.power_supply = lambda kind: "/bat"
+    try:
+        for gauge, state in ((60, 0x10), (80, 0x40)):
+            ec = fresh(gauge)
+            assert step(ec, 80) == "handed to the EC"
+            assert (ec[0x475], ec[0x476], ec[0x3A6]) == (0xD0, state, 0)
+            assert step(ec, 80) is None and ec.writes == 1, "written once"
+        ec.unplug()
+        assert step(ec, 80) is None and ec[0x475] == 0x3C, "nothing to do on battery"
+        ec.put(x340=0x0B)
+        assert step(ec, 80) == "handed to the EC" and ec[0x475] == 0xD0, "back on the adapter"
+        assert step(ec, None) == "released" and ec[0x475] == 0x3C and ec[0x476] == 0
+
+        ec = fresh(95)
+        assert step(ec, 80) == "held" and ec[0x3A6] == 0x1C and ec.writes == 0
+        assert step(ec, 80) is None and not ec.drained, "above the level: never discharged"
+        ec.put(x396=80)
+        assert step(ec, 80) == "handed to the EC" and ec[0x3A6] == 0, "the mode makes way"
+        assert step(ec, 60) == "held" and ec[0x475] == 0x3C and not ec.drained, "level lowered"
+        assert step(ec, 95) == "released" and ec[0x475] == 0x3C, "the EC stops at 90"
+
+        ec = fresh(80, x475=0xD0, x476=0x40)
+        ec.put(x396=81)
+        ec.sleep(1)
+        assert oc.source_profile() == "battery", "a discharge hides the adapter"
+        assert step(ec, 80) == "held" and ec[0x475] == 0x3C and ec[0x3A6] == 0x1C
+
+        ec = fresh(70)
+        ec.obeys = False                                    # an EC with something else there
+        assert step(ec, 80) is None and ec[0x475] == 0x3C, "byte put back"
+        count = ec.writes
+        ec.put(x396=80)
+        assert step(ec, 80) == "held" and ec.writes == count, "then the mode, for good"
+        for odd in ({"x475": 0x12}, {"x476": 0x33}, {"x396": 200}):
+            ec = fresh(80, **odd)
+            step(ec, 80)
+            assert ec.writes == 0, "unexpected bytes: never written"
+        ec = fresh(70, x3A6=0x1A)                           # HP's forced discharge
+        ec.put(x340=0x0B)
+        assert step(ec, 80) is None and ec.writes == 0
+    finally:
+        for name, value in old.items():
+            setattr(oc, name, value)
+    print("PASS  EC charge limit: hand-over, unplug, no discharge, unknown firmware")
+
+
 def fan_alarm_test():
     """The stuck fan alarm on a fake EC: it reads one byte, writes nothing, tells once."""
     from types import SimpleNamespace
@@ -850,7 +957,7 @@ def fan_alarm_test():
 def keyboard_test():
     """The keyboard light on a fake EC memory: one byte written, nothing else."""
     from types import SimpleNamespace
-    names = ("DEV_MEM", "KBD_WINDOW", "model_verified", "time")
+    names = ("DEV_MEM", "EC_WINDOW", "model_verified", "time")
     old = {n: getattr(oc, n) for n in names}
     path = tempfile.mktemp()
     blank = bytearray(0x1000)
@@ -876,7 +983,7 @@ def keyboard_test():
             assert oc.cmd_keyboard(SimpleNamespace(state=state)) == rc, out.getvalue()
         return out.getvalue()
     try:
-        oc.DEV_MEM, oc.KBD_WINDOW = path, 0
+        oc.DEV_MEM, oc.EC_WINDOW = path, 0
         oc.model_verified = lambda: True
         oc.time = SimpleNamespace(sleep=ec_applies)
         put(blank)
@@ -926,6 +1033,7 @@ def main():
     probe_test()
     dgpu_state_test()
     charge_test()
+    ec_limit_test()
     fan_alarm_test()
     keyboard_test()
     return 0

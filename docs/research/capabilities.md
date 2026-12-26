@@ -18,7 +18,7 @@ Yes: works. Partial: limited or read-only. No: refused.
 | Read the EC, sensors, fans | `ec_sys`, `hp-wmi`, `omenctl status` | Yes |
 | Turn the keyboard light on or off | `omenctl keyboard on\|off\|toggle` | Yes |
 | Change keyboard RGB | none | No |
-| Cap battery charging | `omenctl charge 80`, on top of EC mode 3. HP's *Adaptive Battery Extender* stays BIOS-only | Yes |
+| Cap battery charging | `omenctl charge 80`: the EC's own limit, and mode 3 above it. HP's *Adaptive Battery Extender* stays BIOS-only | Yes |
 | Modify or flash the BIOS | none | No |
 
 ## CPU and SMU
@@ -60,7 +60,7 @@ See [`ec-map.md`](ec-map.md).
 | Read the real capacity | Yes | EC `BADC` 70.9 Wh vs `BFCC` ≈ 58-63 Wh; the OS only sees `BFCC` |
 | Read the BIOS charge option | Yes | *Adaptive Battery Extender* = `SHEN` (`0xC5` bit 7) |
 | Change that option | No | EC-owned, re-asserted in under a second |
-| Stop charging (`MBDC`) | Yes | mode 3 holds the battery at 0 mA; the level comes from `omenctl charge` |
+| Stop charging (`MBDC`) | Yes | mode 3 holds the battery at 0 mA; a level comes from `omenctl charge` or from EC byte `0x475` |
 | `charge_control_*` API | No | absent on this model |
 
 See [`battery.md`](battery.md).
