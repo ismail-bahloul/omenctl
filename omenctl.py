@@ -3090,6 +3090,9 @@ RYZENADJ_TO_PM = {
 }
 
 
+SET_LIMITS = tuple(pm for pm, _ in RYZENADJ_TO_PM.values())    # what a profile writes
+
+
 def expected_limits(p):
     """The PM-table values a profile's ryzenadj arguments should produce (W)."""
     want = {}
@@ -3541,9 +3544,8 @@ def log_boot_limits():
     if os.path.exists(BOOT_SEEN):
         return
     ra = pm_limit_values()
-    keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
-    if all(k in ra for k in keys):
-        plog("firmware/POST limits: " + " ".join("%s=%g" % (k, ra[k]) for k in keys))
+    if all(k in ra for k in SET_LIMITS):
+        plog("firmware/POST limits: " + " ".join("%s=%g" % (k, ra[k]) for k in SET_LIMITS))
     try:
         open(BOOT_SEEN, "w").close()
     except OSError:
@@ -3786,19 +3788,33 @@ IN_MODIFY, IN_CLOSE_WRITE, IN_NONBLOCK = 0x2, 0x8, 0o4000
 WATCH_DEBOUNCE = 0.4        # one write = MODIFY then CLOSE_WRITE: coalesce
 WATCH_POLL = 1.0
 WATCH_MIN_INTERVAL = 3.0    # never re-apply more often: a flapping EC must not spin us
-PM_FIELDS = (0x00, 0x08, 0x10, 0x40)   # STAPM, PPT fast, PPT slow, Tctl
+WATCH_BOOT = 180.0          # the firmware's boot-time change comes at 125-130 s
+WATCH_RESUME = 10.0         # and its resume-time ones within ~3 s
 
 
 def pm_limits():
-    """Rounded (STAPM, fast, slow, Tctl) from the PM table, or None."""
-    raw = pm_read()
-    if raw is None:
+    """Rounded SET_LIMITS values from the PM table, or None."""
+    got = pm_limit_values()
+    if not all(k in got for k in SET_LIMITS):
         return None
-    return tuple(round(struct.unpack_from("<f", raw, o)[0], 1) for o in PM_FIELDS)
+    return tuple(round(got[k], 1) for k in SET_LIMITS)
 
 
 def describe(lim):
     return "limits unavailable" if lim is None else "/".join("%g" % v for v in lim[:3])
+
+
+def describe_move(old, new):
+    """STAPM/fast/slow before and after, then the APU and Tctl limits if they moved."""
+    extra = ["%s %g -> %g %s" % (name, old[i], new[i], unit)
+             for i, name, unit in ((3, "apu", "W"), (4, "tctl", "C")) if old[i] != new[i]]
+    return "limits moved %s -> %s%s" % (describe(old), describe(new),
+                                        " (%s)" % ", ".join(extra) if extra else "")
+
+
+def slept():
+    """Seconds spent suspended since boot: it jumps when the machine wakes."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
 
 
 def drain(fd):
@@ -3812,10 +3828,9 @@ def drain(fd):
 def target_pm_limits():
     """The PM-table tuple the stored mode should produce (for the watcher)."""
     want = expected_limits(tuned_profile(mode_profile(read_mode())))
-    keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
-    if not all(k in want for k in keys):
+    if not all(k in want for k in SET_LIMITS):
         return None
-    return tuple(round(want[k], 1) for k in keys)
+    return tuple(round(want[k], 1) for k in SET_LIMITS)
 
 
 class Watcher:
@@ -3823,7 +3838,8 @@ class Watcher:
     expects to keep seeing, `source` the power source of the last apply."""
 
     def __init__(self):
-        self.last = self.source = self.known = None
+        self.last = self.source = self.known = self.woke = None
+        self.slept = slept()
 
     @staticmethod
     def on_target():
@@ -3850,10 +3866,23 @@ class Watcher:
             if not done:
                 source = self.source
         self.source = source
-        self.known = pm_limits() if done else target_pm_limits()
+        # Never what the table says now: the firmware writes its limits one by one,
+        # 0.1 s apart, and one landing after the read-back would become the reference.
+        self.known = target_pm_limits()
+
+    def phase(self):
+        """When a drift happened, for the journal: the firmware has its own habits."""
+        now = time.monotonic()
+        if self.woke is not None and now - self.woke < WATCH_RESUME:
+            return " [resume]"
+        return " [boot]" if now < WATCH_BOOT else ""
 
     def tick(self, event=None):
         """One look at the machine; `event` names a platform_profile write."""
+        asleep = slept()
+        if asleep - self.slept > 1.0:
+            self.woke = time.monotonic()
+        self.slept = asleep
         cur, reason = pm_limits(), event
         if reason is None and peek_mode() in ("auto", "quiet"):
             source = source_profile()
@@ -3861,7 +3890,7 @@ class Watcher:
                 reason = "power source -> %s" % source
         if reason is None and None not in (cur, self.known) and cur != self.known:
             if not self.on_target():        # on target: someone else applied the mode
-                reason = "limits moved %s -> %s" % (describe(self.known), describe(cur))
+                reason = describe_move(self.known, cur) + self.phase()
         if reason is not None:
             self.reapply(reason)
         elif cur is not None:
@@ -3889,7 +3918,7 @@ def cmd_watch(_args):
     # target would otherwise adopt the wrong values and never correct them.
     watcher = Watcher()
     watcher.reapply("startup")
-    print("baseline after startup apply: %s" % describe(watcher.known), flush=True)
+    print("baseline after startup apply: %s" % describe(pm_limits()), flush=True)
     while not stop:
         event = None
         if select.select([fd], [], [], WATCH_POLL)[0]:

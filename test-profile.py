@@ -302,9 +302,9 @@ def target_test():
     oc.read_mode = lambda: "eco"
     oc.source_profile = lambda: "ac"
     try:
-        assert oc.target_pm_limits() == (15.0, 18.0, 15.0, 65.0), oc.target_pm_limits()
+        assert oc.target_pm_limits() == (15.0, 18.0, 15.0, 15.0, 65.0), oc.target_pm_limits()
         oc.read_mode = lambda: "auto"
-        assert oc.target_pm_limits() == (28.0, 36.0, 28.0, 85.0), oc.target_pm_limits()
+        assert oc.target_pm_limits() == (28.0, 36.0, 28.0, 22.0, 85.0), oc.target_pm_limits()
     finally:
         oc.read_mode, oc.source_profile = old_mode, old_source
     print("PASS  watcher target limits follow the stored mode")
@@ -312,14 +312,13 @@ def target_test():
 
 def watcher_test():
     """What makes the watcher apply again, on a fake clock and fake limits."""
-    keys = ("STAPM LIMIT", "PPT LIMIT FAST", "PPT LIMIT SLOW", "THM LIMIT CORE")
-    names = ("pm_limits", "pm_limit_values", "source_profile", "peek_mode", "read_mode",
-             "apply_stored_mode", "time")
+    names = ("pm_limit_values", "source_profile", "peek_mode", "read_mode",
+             "apply_stored_mode", "time", "slept")
     old = {n: getattr(oc, n) for n in names}
 
     class World:
         now, source, mode, result, smu = 100.0, "ac", "auto", True, True
-        limits, applies = {}, 0
+        limits, applies, late, slept = {}, 0, None, 0.0
 
         def set(self, name):
             self.limits = dict(oc.expected_limits(oc.PROFILES[name]))
@@ -328,20 +327,27 @@ def watcher_test():
             self.applies += 1
             if self.result:
                 self.set(oc.mode_profile(self.mode))
+            if self.late:                 # a firmware write right after the read-back
+                self.limits.update(self.late)
+                self.late = None
             return self.result
 
     w = World()
     oc.pm_limit_values = lambda: dict(w.limits) if w.smu else {}
-    oc.pm_limits = lambda: tuple(w.limits[k] for k in keys) if w.smu else None
+    oc.slept = lambda: w.slept
     oc.source_profile = lambda: w.source
     oc.peek_mode = oc.read_mode = lambda: w.mode
     oc.apply_stored_mode = w.apply
     oc.time = type("Clock", (), {"monotonic": staticmethod(lambda: w.now)})
 
+    log = io.StringIO()
+
     def ticks(n=1, event=None):
         """`n` ticks one second apart -> how many applies they caused."""
         before = w.applies
-        with contextlib.redirect_stdout(io.StringIO()):
+        log.seek(0)
+        log.truncate()
+        with contextlib.redirect_stdout(log):
             for _ in range(n):
                 w.now += 1
                 dog.tick(event)
@@ -367,10 +373,34 @@ def watcher_test():
 
         w.set("perf")                             # the firmware moves the limits
         assert ticks(1) == 1 and w.limits["STAPM LIMIT"] == 28.0
+        assert "[boot]" in log.getvalue(), log.getvalue()
         w.set("perf")                             # and again at once: not adopted
         assert ticks(1) == 0 and ticks(4) == 1 and w.limits["STAPM LIMIT"] == 28.0
         w.now += 10
         assert ticks(1, "platform_profile -> 'balanced'") == 1
+
+        w.now += 10                               # a write lands just after the read-back
+        w.set("perf")
+        w.late = {"PPT LIMIT SLOW": 54.0}
+        assert ticks(1) == 1 and w.limits["PPT LIMIT SLOW"] == 54.0
+        assert ticks(4) == 1 and w.limits["PPT LIMIT SLOW"] == 28.0, "drift adopted"
+
+        w.now += 10                               # only the APU limit moves
+        w.limits["PPT LIMIT APU"] = 54.0
+        assert ticks(1) == 1 and w.limits["PPT LIMIT APU"] == 22.0
+        assert "limits moved 28/36/28 -> 28/36/28 (apu 22 -> 54 W) in" in log.getvalue(), \
+            log.getvalue()
+
+        w.now += 10                               # wake: five limits, tagged as such
+        w.slept += 30
+        w.limits.update({"STAPM LIMIT": 50.0, "PPT LIMIT FAST": 65.0, "PPT LIMIT SLOW": 54.0,
+                         "PPT LIMIT APU": 54.0, "THM LIMIT CORE": 100.0})
+        assert ticks(1) == 1
+        assert ("limits moved 28/36/28 -> 50/65/54 (apu 22 -> 54 W, tctl 85 -> 100 C) [resume]"
+                in log.getvalue()), log.getvalue()
+        w.now += 20                               # long after the wake: a plain drift
+        w.limits["STAPM LIMIT"] = 45.0
+        assert ticks(1) == 1 and "[" not in log.getvalue(), log.getvalue()
 
         w.now += 10                               # `omenctl profile perf` in a terminal
         w.mode = "perf"
@@ -406,7 +436,7 @@ def watcher_test():
     finally:
         for name, value in old.items():
             setattr(oc, name, value)
-    print("PASS  watcher: power source, drift, too-soon retries, other applies, no SMU")
+    print("PASS  watcher: power source, drift, late writes, APU, resume, retries, no SMU")
 
 
 def stored_mode_test():

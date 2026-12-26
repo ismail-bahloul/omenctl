@@ -71,9 +71,20 @@ The limits hold, except in two measured cases:
 1. **Something writes `platform_profile`.** The EC re-applies its own limits
    within a second. `omenctl watch` watches the attribute with `inotify` and
    re-applies the stored mode as soon as it changes.
-2. **Drift with nothing written.** Seen 1-2 minutes after an apply, and after
-   an S3 resume. Invisible to `inotify`, so the limits are polled every second.
-   The profile is only re-applied when the values actually moved.
+2. **Drift with nothing written.** Invisible to `inotify`, so the limits are
+   polled every second. The profile is only re-applied when the values actually
+   moved.
+
+The second case is the HP firmware selecting its own power level. Traced on an
+88D2 with BIOS F.30, on AC (2026-12-26):
+
+| When | Firmware methods | Limits (STAPM/fast/slow, APU, Tctl) |
+|---|---|---|
+| 125-130 s after boot | `_Q8E`, then three `DPTC` calls | 50/65/54 W, APU and Tctl unchanged |
+| S3 resume | `PWLD`, then `_Q8E`, three `DPTC` calls each | 54/65/54 then 50/65/54 W, 54 W, 100 C |
+
+Later drifts to 45/45/45 and 35/35/35 W are in the journals too. They match the
+next levels of the same firmware table, but no trace has caught one yet.
 
 Watcher details:
 
@@ -82,6 +93,18 @@ inotify on /sys/class/platform-profile/platform-profile-0/profile
 debounce 0.4 s        # one write = MODIFY then CLOSE_WRITE
 poll 1.0 s            # for silent drift
 min re-apply 3 s      # a flapping EC must not spin the loop
+```
+
+It compares the five limits a profile writes: STAPM, fast, slow, APU and Tctl.
+The firmware writes its own one at a time, about 0.1 s apart, so the reference is
+always the stored mode's target. A value read back after an apply could already
+be the firmware's.
+
+The journal gives STAPM/fast/slow before and after, the APU and Tctl limits when
+they moved, and `[boot]` (first 180 s) or `[resume]` (10 s after a wake):
+
+```
+re-applied after limits moved 28/36/28 -> 50/65/54 (apu 22 -> 54 W, tctl 85 -> 100 C) [resume] in 0.27s
 ```
 
 The fan daemon and the watcher are separate units. The first owns `0x2C` /
@@ -108,7 +131,8 @@ Three paths tested and closed:
 - **`PPT APU`** does not cap the package in `perf`. Under a 2 min all-core AES
   load (2026-12-16), its live value tracked `PPT slow` up to 53.5 W against a
   42 W limit. The real cap was Tctl: 90 °C, with the package settling around
-  46-48 W. So the watcher does not need to poll this field.
+  46-48 W. The watcher still compares it: it comes with the same read, and an
+  apply is only reported as done when it matches.
 - **`PL4`** reads `0 W`: there is no separate package budget to exploit.
 - **The "base concurrent" limit** reads `0`: no lever there either.
 
